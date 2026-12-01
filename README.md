@@ -44,6 +44,16 @@ python scripts/audit.py --root ~/code --config my-weights.json
 
 零依赖，Python 3.8+。一次遍历收集全部元信息，扫几十个项目通常在 1 秒内。
 
+### 作为 agent skill 安装
+
+想让它被 agent 自动调用（而不是每次手敲命令），放到 skills 目录：
+
+```bash
+git clone <this-repo> ~/.workbuddy/skills/project-base-audit
+```
+
+之后直接说「给我这些项目做个基座体检」就会触发。`SKILL.md` 是给 agent 看的操作手册，`README.md`（本文件）是给人看的。
+
 ---
 
 ## 两种看法
