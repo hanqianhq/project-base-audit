@@ -54,7 +54,7 @@ python scripts/audit.py --root ~/code --config my-weights.json
 python scripts/audit.py --root ~/code --format html --open
 ```
 
-生成一个自包含单文件，零外部依赖，桌面和手机都能读：
+生成一个自包含单文件，零外部依赖，双击就能看：
 
 - 顶部一句话结论 + 三个统计（项目数 / 70 分以上 / 被门槛卡住）
 - 总览表：分数、档位、卡点、最短板

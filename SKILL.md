@@ -28,7 +28,7 @@ agent_created: true
 python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> --format html --open
 ```
 
-默认生成 `baseline-report-<时间>.html`——自包含单文件，零外部依赖，手机也能看。终端同时会打印前 8 个项目的分数，不用非得开浏览器。
+默认生成 `baseline-report-<时间>.html`——自包含单文件，零外部依赖，双击就能看。终端同时会打印前 8 个项目的分数，不用非得开浏览器。
 
 **格式怎么选**：
 

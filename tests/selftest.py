@@ -141,7 +141,7 @@ def main():
             check(cards == len(res), f"卡片数应与项目数一致（{cards} / {len(res)}）")
             check("None" not in doc and "{}" not in doc, "无未替换占位符")
             check('class="tw"' in doc, "表格有横向滚动容器")
-            check("max-width:680px" in doc, "含移动端断点")
+            check("max-width:920px" in doc, "正文栏宽受控")
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

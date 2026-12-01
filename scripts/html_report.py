@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """HTML 报告渲染：自包含单文件，零外部依赖，极简黑白灰。
 
-设计约束：
+设计约束（桌面阅读）：
 - 不用彩色做强调。优先级靠灰度层级 + 字重 + 条长表达。
 - 大留白，圆角克制，字距收紧。
-- 桌面与移动端都要能读。
+- 正文栏宽控制在 920px，长行不超过 62ch。
 """
 
 from datetime import datetime
@@ -185,26 +185,6 @@ footer{
 footer p{margin:0 0 6px}
 footer code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 
-@media (max-width:680px){
-  main{padding:44px 18px 72px}
-  h1{font-size:26px}
-  .lede{font-size:17px}
-  .stats{gap:22px 0;margin-bottom:44px}
-  .stat{padding-right:28px}
-  .stat b{font-size:20px}
-  section{margin-bottom:48px}
-  .hide-sm{display:none}
-  .hide-xs{display:none}
-  body{overflow-x:hidden}
-  .card{padding:20px 18px;border-radius:12px}
-  .card-head{flex-direction:column;gap:12px}
-  .card-score{text-align:left}
-  .card-score .n{font-size:32px}
-  .dim{grid-template-columns:78px 1fr 32px;gap:10px}
-  .dim-name{font-size:12px}
-  ol.order li{grid-template-columns:20px 1fr;gap:12px}
-  .gain{grid-column:2;color:var(--ink4);font-size:12px}
-}
 @media print{
   body{background:#fff}
   main{max-width:none;padding:0}
@@ -252,14 +232,14 @@ def _table(results):
         weak = "、".join(f'{DIM_LABELS[k]} {v}' for k, v in r["weakest"])
         rows.append(
             f'<tr><td class="nm">{escape(r["name"])}</td>'
-            f'<td class="kind hide-sm">{escape(r["kind"])}</td>'
+            f'<td class="kind">{escape(r["kind"])}</td>'
             f'<td class="num-cell r">{r["score"]:.1f}</td>'
-            f'<td class="hide-sm">{escape(r["band"])}</td>'
+            f'<td>{escape(r["band"])}</td>'
             f'<td>{gates}</td>'
-            f'<td class="kind hide-xs">{weak}</td></tr>')
-    head = ('<thead><tr><th>项目</th><th class="hide-sm">类型</th>'
-            '<th class="r">分数</th><th class="hide-sm">档位</th>'
-            '<th>卡点</th><th class="hide-xs">最短板</th></tr></thead>')
+            f'<td class="kind">{weak}</td></tr>')
+    head = ('<thead><tr><th>项目</th><th>类型</th>'
+            '<th class="r">分数</th><th>档位</th>'
+            '<th>卡点</th><th>最短板</th></tr></thead>')
     return f'<div class="tw"><table>{head}<tbody>{"".join(rows)}</tbody></table></div>'
 
 
@@ -337,7 +317,6 @@ def render_html(results, root, cfg, version="1.1.0"):
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>项目基座体检 · {now}</title>
 <style>{CSS}</style>
 </head>
