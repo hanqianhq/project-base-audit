@@ -124,6 +124,25 @@ def main():
         print("\n不适用维度：")
         check(res["notes"]["score"] > 0, "笔记库不该因缺 run 得 0 分")
 
+        print("\nHTML 报告：")
+        hp = tmp / "report.html"
+        p2 = subprocess.run(
+            [sys.executable, str(AUDIT), "--root", str(tmp), "--format", "html",
+             "--out", str(hp)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        gen = p2.returncode == 0 and hp.exists()
+        check(gen, "报告生成成功")
+        if gen:
+            doc = hp.read_text(encoding="utf-8")
+            check(doc.startswith("<!DOCTYPE html>"), "是完整 HTML 文档")
+            check("</html>" in doc, "结构闭合")
+            cards = doc.count('class="card"')
+            check(cards == len(res), f"卡片数应与项目数一致（{cards} / {len(res)}）")
+            check("None" not in doc and "{}" not in doc, "无未替换占位符")
+            check('class="tw"' in doc, "表格有横向滚动容器")
+            check("max-width:680px" in doc, "含移动端断点")
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

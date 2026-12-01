@@ -25,8 +25,19 @@ agent_created: true
 ### 第一步 · 扫
 
 ```bash
-python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> --json /tmp/pba.json
+python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> --format html --open
 ```
+
+默认生成 `baseline-report-<时间>.html`——自包含单文件，零外部依赖，手机也能看。终端同时会打印前 8 个项目的分数，不用非得开浏览器。
+
+**格式怎么选**：
+
+| 场景 | 用法 |
+|---|---|
+| 首次体检、要给用户看 | `--format html --open` |
+| 对话里直接读 | 默认 md，打到 stdout |
+| 存进表格排序 | `--format csv --out r.csv` |
+| 交给别的脚本处理 | `--format json` |
 
 常用参数：
 
@@ -36,7 +47,8 @@ python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> -
 | `--depth 3` | 递归深度。monorepo 密集或项目埋得深时加大 |
 | `--top 5` | 只看最差的 N 个 |
 | `--only a,b` / `--exclude c,d` | 只看 / 排除指定项目 |
-| `--format md\|json\|csv` | 输出格式，默认 md |
+| `--format md\|json\|csv\|html` | 输出格式，默认 md |
+| `--open` | html 生成后用浏览器打开 |
 | `--config cfg.json` | 覆盖权重 / 阈值 / 忽略目录，只写要改的键 |
 | `--json r.json` | 额外落一份 JSON，便于后续处理 |
 

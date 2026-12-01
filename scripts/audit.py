@@ -20,6 +20,12 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from html_report import render_html
+except Exception:          # html_report.py 缺失时降级，不影响其他格式
+    render_html = None
+
 VERSION = "1.1.0"
 
 # ---------------------------------------------------------------- 默认配置
@@ -965,7 +971,7 @@ def render_md(results, root, cfg):
 
     L.append("## 总览")
     L.append("")
-    L.append("| 项目 | 类型 | 主语言 | 分数 | 档位 | 卡点 | 最短板 |")
+    L.append("| 项目 | 类型 | 主语言 | 分数/100 | 档位 | 卡点 | 最短板 |")
     L.append("|---|---|---|---|---|---|---|")
     for r in results:
         gate = "⚠ " + "/".join(GATE_LABELS[g] for g in r["gates"]) if r["gates"] else "—"
@@ -1029,9 +1035,11 @@ def main():
     ap.add_argument("--only", default="", help="只看这些项目名，逗号分隔")
     ap.add_argument("--exclude", default="", help="排除这些项目名，逗号分隔")
     ap.add_argument("--top", type=int, default=0, help="只输出最差的 N 个")
-    ap.add_argument("--format", default="md", choices=["md", "json", "csv"], help="输出格式")
+    ap.add_argument("--format", default="md", choices=["md", "json", "csv", "html"],
+                    help="输出格式；html 会生成自包含报告文件")
     ap.add_argument("--json", default="", help="额外落一份 JSON")
     ap.add_argument("--out", default="", help="结果写入文件（默认 stdout）")
+    ap.add_argument("--open", action="store_true", help="html 生成后用浏览器打开")
     ap.add_argument("--config", default="", help="配置文件（JSON），覆盖权重/阈值/忽略目录")
     ap.add_argument("--version", action="version", version=f"audit {VERSION}")
     args = ap.parse_args()
@@ -1077,12 +1085,42 @@ def main():
         body = json.dumps(results, ensure_ascii=False, indent=2)
     elif args.format == "csv":
         body = render_csv(results)
+    elif args.format == "html":
+        if render_html is None:
+            print("缺少 scripts/html_report.py，无法生成 HTML 报告", file=sys.stderr)
+            return 2
+        body = render_html(results, root, cfg, VERSION)
+        if not args.out:
+            args.out = f"baseline-report-{datetime.now().strftime('%Y%m%d-%H%M')}.html"
     else:
         body = render_md(results, root, cfg)
 
     if args.out:
-        Path(args.out).write_text(body, encoding="utf-8")
-        print(f"已写入 {args.out}（{len(results)} 个项目）")
+        out_path = Path(args.out).expanduser().resolve()
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        out_path.write_text(body, encoding="utf-8")
+        print(f"已写入 {out_path}（{len(results)} 个项目）")
+
+        if args.format == "html":
+            print()
+            for r in results[:8]:
+                mark = ("⚠ " + "/".join(GATE_LABELS[g] for g in r["gates"])) if r["gates"] else ""
+                print(f"  {r['score']:>5.1f}  {r['band']:<5} {r['name']}  {mark}")
+            if len(results) > 8:
+                print(f"        … 还有 {len(results) - 8} 个，见报告")
+            if args.open:
+                try:
+                    if sys.platform.startswith("win"):
+                        os.startfile(str(out_path))
+                    elif sys.platform == "darwin":
+                        os.system(f'open "{out_path}"')
+                    else:
+                        os.system(f'xdg-open "{out_path}" >/dev/null 2>&1')
+                except Exception as e:
+                    print(f"（自动打开失败：{e}，手动打开上面那个路径即可）", file=sys.stderr)
     else:
         print(body)
 
