@@ -115,6 +115,22 @@ tbody tr:last-child td{border-bottom:none}
 .tag.ghost{background:transparent;border:1px solid var(--line);color:var(--ink3)}
 .dash{color:var(--ink4)}
 
+/* ---- 风险 ---- */
+.risks{list-style:none;margin:0;padding:0}
+.risks li{
+  padding:13px 0 13px 16px;border-left:2px solid var(--ink);
+  margin-bottom:4px;font-size:14px;line-height:1.6
+}
+.risks li.med{border-left-color:#a9a9a1}
+.risks li.low{border-left-color:#dadad2}
+.risks li b{font-weight:500}
+.risks li .pn{
+  display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11.5px;color:var(--ink4);margin-bottom:3px;letter-spacing:0
+}
+.risks li .rt{font-weight:500;display:block}
+.risks li span.why{display:block;font-size:12.5px;color:var(--ink3);margin-top:3px}
+
 /* ---- 动手顺序 ---- */
 ol.order{list-style:none;counter-reset:o;margin:0;padding:0}
 ol.order li{
@@ -223,6 +239,22 @@ def _lede(results):
     return f'<p class="lede">{txt}</p>'
 
 
+def _risks(results):
+    items = [(r["name"], x) for r in results for x in r.get("risks", [])]
+    if not items:
+        return ""
+    lvl = {"high": 0, "med": 1, "low": 2}
+    items.sort(key=lambda t: lvl.get(t[1]["level"], 9))
+    lis = "".join(
+        f'<li class="{escape(rk["level"])}">'
+        f'<span class="pn">{escape(name)}</span>'
+        f'<span class="rt">{escape(rk["title"])}</span>'
+        f'<span class="why">{escape(rk["why"])}</span></li>'
+        for name, rk in items)
+    return ('<section><h2>风险<em>不是分数问题，是现在就该停手的</em></h2>'
+            f'<ul class="risks">{lis}</ul></section>')
+
+
 def _table(results):
     rows = []
     for r in results:
@@ -256,7 +288,7 @@ def _order(results):
     return f'<ol class="order">{"".join(items)}</ol>'
 
 
-def _card(r, weights):
+def _card(r, weights, cap=60):
     tones = {k: _tone(r["scores"][k]) for k in DIM_ORDER}
     dims = []
     for k in DIM_ORDER:
@@ -270,18 +302,28 @@ def _card(r, weights):
 
     if r["capped"]:
         why = "、".join(GATE_TEXT.get(g, g) for g in r["gates"])
+        if r["weighted"] >= cap:
+            detail = f'加权 {r["weighted"]:.1f} 分，因「{why}」压到 {cap} 以下。'
+        else:
+            detail = f'因「{why}」触发封顶（上限 {cap}）；当前加权只有 {r["weighted"]:.1f}。'
         flag = (f'<div class="flag"><b>总分被压制</b>'
-                f'<span>加权 {r["weighted"]:.1f} 分，因「{why}」压到阈值以下。'
-                f'先解这个，别的才有意义。</span></div>')
+                f'<span>{detail}先解这个，别的才有意义。</span></div>')
     else:
         k, v = r["weakest"][0]
         flag = (f'<div class="flag plain"><span>未触发门槛。七项里最低的是'
                 f' <b>{DIM_LABELS[k]}</b>（{v}/100）——{DIM_HINTS[k]}。</span></div>')
 
-    ev = " · ".join(
-        f'{DIM_LABELS[k]} {"；".join(r["evidence"][k][:3])}'
-        for k, _v in r["weakest"][:2] if r["evidence"][k])
-    ev_html = f'<p class="ev"><b>证据</b>{escape(ev)}</p>' if ev else ""
+    # 证据优先展示「待处理」项：⚠ 才是要动手的，不是最短板那两个
+    warns = []
+    for k in DIM_ORDER:
+        ws = [str(e) for e in r["evidence"][k] if str(e).startswith("⚠")]
+        if ws:
+            warns.append(f'{DIM_LABELS[k]}：{"；".join(ws[:3])}')
+    if not warns:
+        warns = [f'{DIM_LABELS[k]} {"；".join(r["evidence"][k][:3])}'
+                 for k, _v in r["weakest"][:2] if r["evidence"][k]]
+    ev = " · ".join(warns[:4])
+    ev_html = f'<p class="ev"><b>待处理</b>{escape(ev)}</p>' if ev else ""
 
     meta = escape(r["kind"])
     lang = (r.get("main_lang") or "").strip()
@@ -307,11 +349,11 @@ def _card(r, weights):
 </article>"""
 
 
-def render_html(results, root, cfg, version="1.1.0"):
+def render_html(results, root, cfg, version="1.2.0"):
     weights = cfg.get("weights", {})
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     cap = cfg.get("gate", {}).get("cap", 60)
-    cards = "\n".join(_card(r, weights) for r in results)
+    cards = "\n".join(_card(r, weights, cap) for r in results)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -330,6 +372,8 @@ def render_html(results, root, cfg, version="1.1.0"):
 
   {_lede(results)}
   {_stat_block(results)}
+
+  {_risks(results)}
 
   <section>
     <h2>总览<em>满分 100</em></h2>

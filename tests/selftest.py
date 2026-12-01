@@ -48,17 +48,19 @@ def build_samples(root: Path):
         "`npm run dev`，端口 3000。",
         "## 反直觉的地方",
         "- `src/legacy/` 还在生产用，被 cron 调用，别删。",
-        "- 改 schema 必须同时改 `migrations/001.sql` 和 `prisma/schema.prisma`，否则线上会挂。",
+        "- 改接口要同时改 `migrations/001.sql` 和 `src/main.ts`，否则线上会挂。",
         "- 测试不能连真实库跑，会清表。",
     ]))
     w(good, "README.md", "# good-app\n\n" + "说明。" * 300)
     w(good, "docs/ARCHITECTURE.md", "# 架构\n")
     w(good, "docs/DATA-MODEL.md", "# 数据模型\n")
     w(good, "docs/index.md", "- [架构](ARCHITECTURE.md)\n- [数据模型](DATA-MODEL.md)\n")
-    w(good, ".env.example", "DB_URL=\n")
+    w(good, ".env.example", "API_KEY=\n")
     w(good, ".gitignore", ".env\nnode_modules\n")
     w(good, "migrations/001.sql", "select 1;\n")
+    w(good, ".github/workflows/ci.yml", "name: ci\n")
     w(good, "src/main.ts", "export const a = 1;\n")
+    w(good, "src/legacy/old.ts", "export const legacy = 1;\n")
     w(good, "src/main.test.ts", "it('x', () => {});\n")
     w(good, "src/b.spec.ts", "it('y', () => {});\n")
 
@@ -82,6 +84,32 @@ def build_samples(root: Path):
     for i in range(9):
         w(root / "notes", f"n{i}.md", f"# note {i}\n")
 
+    # 上下文爆炸：篇幅超预算 + 说教 + 引用的路径全都不存在
+    bloated_lines = ["# 规范", ""]
+    bloated_lines += [f"你应该始终遵循第 {i} 条规范，保持代码风格一致。"
+                      for i in range(200)]
+    bloated_lines += ["- 入口在 `src/app/entry.ts`",
+                      "- 路由在 `src/routes/all.ts`",
+                      "- 配置在 `config/app.yml`",
+                      "- 工具在 `src/utils/kit.ts`",
+                      "- 类型在 `src/types/model.ts`"]
+    bloated_lines += [f"补充第 {i} 行：请尽量保持可维护。" for i in range(120)]
+    w(root / "bloated", "AGENTS.md", "\n".join(bloated_lines))
+    w(root / "bloated", "package.json", json.dumps({
+        "name": "bloated", "dependencies": {"next": "14"},
+        "scripts": {"dev": "next dev"}}))
+    w(root / "bloated", "src/main.ts", "export const a=1\n")
+
+    # 有数据库但没有查询入口
+    w(root / "nopipe", ".env.example",
+      "DATABASE_URL=postgres://user:pass@prod/app\n")
+    w(root / "nopipe", ".gitignore", ".env\n")
+    w(root / "nopipe", "prisma/schema.prisma", 'generator client {}\n')
+    w(root / "nopipe", "package.json", json.dumps({
+        "name": "nopipe", "dependencies": {"next": "14", "@prisma/client": "5"},
+        "scripts": {"dev": "next dev"}}))
+    w(root / "nopipe", "src/index.ts", "export {}\n")
+
 
 def run_audit(root: Path):
     out = subprocess.run(
@@ -101,7 +129,7 @@ def main():
         res = run_audit(tmp)
 
         print("发现项目：")
-        check(len(res) == 6, f"应发现 6 个项目，实际 {len(res)}")
+        check(len(res) == 8, f"应发现 8 个项目，实际 {len(res)}")
 
         print("\n类型识别：")
         for name, want in (("good-app", "web-app"), ("mid-app", "node-service"),
@@ -123,6 +151,20 @@ def main():
 
         print("\n不适用维度：")
         check(res["notes"]["score"] > 0, "笔记库不该因缺 run 得 0 分")
+
+        print("\n上下文税：")
+        ctx_b = res["bloated"]["scores"]["context"]
+        ctx_g = res["good-app"]["scores"]["context"]
+        check(ctx_b < 45, f"爆炸型 AGENTS.md 应低分，实际 {ctx_b}")
+        check(ctx_g >= 70, f"合规 AGENTS.md 应高分，实际 {ctx_g}")
+
+        print("\n风险识别：")
+        bt = [x["title"] for x in res["bloated"]["risks"]]
+        check(any("路径" in t for t in bt), "识别出文档引用的路径已失效")
+        check(any("行" in t for t in bt), "识别出上下文过长")
+        nt = [x["title"] for x in res["nopipe"]["risks"]]
+        check(any("查询入口" in t for t in nt), "识别出有库无查询通道")
+        check(res["good-app"]["risks"] == [], "合规项目不应有红旗")
 
         print("\nHTML 报告：")
         hp = tmp / "report.html"

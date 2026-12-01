@@ -26,7 +26,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -120,6 +120,19 @@ BOILERPLATE_RE = re.compile(
     r"技术栈|tech stack)",
     re.IGNORECASE,
 )
+
+# 说教式表述：教模型怎么当程序员，模型本来就懂。
+# 这些句子占了篇幅，但不提供任何这个项目独有的信息。
+LECTURE_RE = re.compile(
+    r"(你应该|应当|建议你|建议使用|尽量|最好|请注意保持|保持良好|保持一致|"
+    r"遵循以下|养成|切记要|should |make sure to|be sure to|consider |"
+    r"try to |best practice|prefer |remember to|don't forget to|"
+    r"keep in mind)",
+    re.IGNORECASE,
+)
+
+# 提取反引号里的路径引用，用来验证文档是否还在说真话
+PATH_IN_BACKTICK_RE = re.compile(r"`([^`\n]{2,120})`")
 
 PLACEHOLDER_RE = re.compile(
     r"(no test specified|echo\s+[\"'].*(no|not).*test|exit\s+1|"
@@ -679,27 +692,75 @@ def _read_agent_doc(p: Path):
     return None, ""
 
 
+def _path_health(text: str, root: Path):
+    """文档里引用的路径，现在还有多少真实存在。
+
+    这是比 mtime 更硬的新鲜度证据：mtime 会被 clone 重置，引用失效不会。
+    """
+    refs = []
+    for raw in PATH_IN_BACKTICK_RE.findall(text):
+        s = raw.strip()
+        if not s or " " in s:
+            continue
+        # 只认看起来像路径的东西：含 /，或带已知源码后缀
+        if "/" not in s and not re.search(r"\.(ts|tsx|js|jsx|py|go|rs|sql|json|ya?ml|toml|md|sh)$", s):
+            continue
+        if s.startswith(("http://", "https://", "npm ", "pnpm ", "make ", "git ")):
+            continue
+        refs.append(s)
+
+    if not refs:
+        return 0, 0.0
+
+    uniq = list(dict.fromkeys(refs))[:40]
+    alive = 0
+    for r in uniq:
+        cand = (root / r.lstrip("/")).resolve() if not r.startswith("~") else None
+        try:
+            if cand is not None and str(cand).startswith(str(root.resolve())) and cand.exists():
+                alive += 1
+        except (OSError, ValueError):
+            continue
+    return len(uniq), (alive / len(uniq) if uniq else 0.0)
+
+
 def check_context(prof: Profile):
-    """常驻上下文里有多少条是「不说就会做错方向」的真知识。"""
+    """常驻上下文：是帮 agent 少走弯路，还是每轮都在收税。
+
+    三个硬指标：信号密度（真知识占比）、路径有效性（文档是否还在说真话）、
+    上下文税（长度 / 代码块 / 清单条数 / 说教表述）。
+    """
     f, text = _read_agent_doc(prof.path)
     if f is None:
-        return 0, ["缺 AGENTS.md"], {"lines": 0, "signal_ratio": 0.0, "file": ""}
+        return 0, ["缺 AGENTS.md"], {
+            "lines": 0, "signal_ratio": 0.0, "file": "", "refs": 0,
+            "valid_ratio": 0.0, "fences": 0, "bullets": 0, "lecture": 0,
+        }
 
     lines = [ln for ln in text.splitlines() if ln.strip()]
     n = len(lines)
     signal = sum(1 for ln in lines if SIGNAL_RE.search(ln))
+    lecture = sum(1 for ln in lines
+                  if LECTURE_RE.search(ln) and not SIGNAL_RE.search(ln))
     boiler = sum(1 for ln in lines if BOILERPLATE_RE.search(ln))
-    concrete = len(re.findall(
-        r"`[^`]*[/.][^`]*`|[`/][\w\-.]+/[\w\-./]+", text))
+    fences = text.count("```") // 2
+    bullets = len(re.findall(r"^\s*(?:[-*+]|\d+\.)\s+", text, re.MULTILINE))
+    n_refs, valid_ratio = _path_health(text, prof.path)
     ratio = (signal / n) if n else 0.0
 
-    score, hit = 30, [f.name, f"{n} 行"]
-    if 15 <= n <= 150:
-        score += 20
-        hit.append("长度在预算内")
-    elif n > 200:
-        hit.append("⚠ 过长，每轮加税")
+    score, hit = 25, [f.name, f"{n} 行"]
 
+    # 长度：150 行内不收费，150-300 半价，超过 300 开始反向
+    if n <= 150:
+        score += 15
+        hit.append("长度在预算内")
+    elif n <= 300:
+        score += 8
+        hit.append(f"{n} 行，偏长")
+    else:
+        hit.append(f"⚠ {n} 行，相当于每轮加税")
+
+    # 信号密度：真知识占比
     if ratio >= 0.25:
         score += 30
         hit.append(f"信号密度 {ratio:.0%}")
@@ -707,17 +768,38 @@ def check_context(prof: Profile):
         score += 15
         hit.append(f"信号密度偏低 {ratio:.0%}")
     else:
-        hit.append(f"⚠ 信号密度仅 {ratio:.0%}")
+        hit.append(f"⚠ 信号密度仅 {ratio:.0%}，基本是模板")
 
-    if concrete >= 3:
-        score += 20
-        hit.append(f"{concrete} 处具体路径")
-    if boiler >= 3:
+    # 路径有效性：文档是否还在说真话
+    if n_refs >= 3:
+        if valid_ratio >= 0.8:
+            score += 30
+            hit.append(f"{n_refs} 处路径全部有效")
+        elif valid_ratio >= 0.5:
+            score += 18
+            hit.append(f"{n_refs} 处路径，{valid_ratio:.0%} 仍存在")
+        else:
+            score += 5
+            hit.append(f"⚠ {n_refs} 处路径，仅 {valid_ratio:.0%} 存在")
+
+    # 上下文税：这四项是「写得越多反而越差」的部分
+    if lecture >= 5:
+        score -= 12
+        hit.append(f"⚠ {lecture} 条说教式表述，模型本来就懂")
+    if fences >= 3:
         score -= 10
+        hit.append(f"⚠ {fences} 个代码块，应该改成指路径")
+    if bullets > 30:
+        score -= 10
+        hit.append(f"⚠ {bullets} 条清单，超量后会被忽略")
+    if boiler >= 3:
+        score -= 8
         hit.append("⚠ 套话偏多")
 
     return max(0, min(score, 100)), hit, {
         "lines": n, "signal_ratio": ratio, "file": str(f),
+        "refs": n_refs, "valid_ratio": valid_ratio,
+        "fences": fences, "bullets": bullets, "lecture": lecture,
     }
 
 
@@ -819,35 +901,130 @@ def check_ops(prof: Profile):
     return min(score, 100), hit
 
 
+DB_ENV_RE = re.compile(
+    r"(DATABASE_URL|DB_URL|DB_HOST|DB_NAME|DB_USER|POSTGRES|MYSQL|MONGO|"
+    r"SUPABASE|PLANETSCALE|NEON_|REDIS_URL)", re.IGNORECASE)
+
+DB_DRIVER_RE = re.compile(
+    r"\b(prisma|drizzle|knex|typeorm|sequelize|sqlalchemy|psycopg2?|asyncpg|"
+    r"pymysql|mysql2|mongoose|gorm|diesel|sqlx|django\.db|alembic)\b", re.IGNORECASE)
+
+# 「查数据该走哪」的入口：Makefile target / npm script / CLI 子命令
+DB_CHANNEL_RE = re.compile(
+    r"\b(db|sql|query|psql|mysql|sqlite|schema|migrate|seed|dump)\b", re.IGNORECASE)
+
+READONLY_RE = re.compile(r"(read[\s_-]?only|只读|仅查询|select\s+only)", re.IGNORECASE)
+
+
+def check_data_access(prof: Profile):
+    """查正式数据走的是不是受控通道。
+
+    这条比「有没有 .env.example」重要得多：有库没通道，agent 就只能自己
+    拼连接串直连生产，一次 UPDATE 就是事故。
+    """
+    p = prof.path
+    hit = []
+
+    env_txt = ""
+    for n in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+        if (p / n).is_file():
+            env_txt += read_text(p / n, 50_000)
+
+    # 有没有数据库：只看「连得上」的证据。migrations 目录不算——
+    # 有 migration 说明管着库，不代表项目里有连接凭据。
+    has_db = bool(DB_ENV_RE.search(env_txt))
+    if not has_db:
+        if (p / "prisma" / "schema.prisma").is_file() or (p / "alembic.ini").is_file():
+            has_db = True
+        elif DB_DRIVER_RE.search(env_txt):
+            has_db = True
+        elif (p / "package.json").is_file():
+            pkg0 = read_json(p / "package.json") or {}
+            deps = {}
+            for k in ("dependencies", "devDependencies"):
+                if isinstance(pkg0.get(k), dict):
+                    deps.update(pkg0[k])
+            if DB_DRIVER_RE.search(" ".join(deps.keys())):
+                has_db = True
+        elif DB_DRIVER_RE.search(read_text(p / "pyproject.toml") + read_text(p / "requirements.txt")):
+            has_db = True
+
+    # 受控通道：只认「真的能跑的命令」。文档里出现 migrate 这个词不算。
+    blob = "".join(read_text(p / n, 200_000) for n in
+                   ("Makefile", "makefile", "justfile", "Taskfile.yml"))
+    pkg = read_json(p / "package.json") if (p / "package.json").is_file() else None
+    blob += " " + " ".join(str(v) for v in ((pkg or {}).get("scripts") or {}).values())
+    sub = p / "scripts"
+    if sub.is_dir():
+        try:
+            blob += " " + " ".join(f.name for f in sub.iterdir())
+        except OSError:
+            pass
+    has_channel = bool(DB_CHANNEL_RE.search(blob))
+
+    _af, agent_txt = _read_agent_doc(p)
+    if not has_channel and agent_txt:
+        # 文档里明确指了一条查询路径，也算（但它必须是句指引，不是巧合出现的词）
+        has_channel = bool(re.search(
+            r"(查(数据|库)|查询数据|db\s+query|query\.sh|psql |只读账号|只读库)",
+            agent_txt, re.IGNORECASE))
+
+    has_readonly = bool(READONLY_RE.search(blob) or READONLY_RE.search(env_txt)
+                        or READONLY_RE.search(agent_txt))
+
+    if not has_db:
+        return 100, ["不涉及数据库"], {
+            "has_db": False, "has_channel": False, "has_readonly": False}
+
+    if has_channel and has_readonly:
+        hit += ["有查询入口", "限定只读"]
+        score = 100
+    elif has_channel:
+        hit += ["有查询入口", "⚠ 没写只读约束"]
+        score = 65
+    else:
+        hit += ["⚠ 有库但没有查询入口"]
+        score = 20
+        if has_readonly:
+            score = 35
+
+    return score, hit, {
+        "has_db": True, "has_channel": has_channel, "has_readonly": has_readonly}
+
+
 def check_guard(prof: Profile):
     """出错时回不回得来。"""
     p = prof.path
     hit, score = [], 0
 
     if find_first(p, (".env.example", ".env.sample", ".env.template", ".env.dist")):
-        score += 30
+        score += 20
         hit.append(".env.example")
 
     gi = read_text(p / ".gitignore", 200_000)
-    if re.search(r"^[./]*\.env", gi, re.MULTILINE) or re.search(r"^\*\.env", gi, re.MULTILINE):
-        score += 25
+    if re.search(r"^\s*[./]*\.env", gi, re.MULTILINE) or re.search(r"^\*\.env", gi, re.MULTILINE):
+        score += 20
         hit.append(".gitignore 挡住 .env")
 
     mig_dirs = ("migrations", "migrate", "db/migrate", "alembic", "prisma/migrations",
                 "src/migrations", "database/migrations", "supabase/migrations")
     if any((p / d).is_dir() for d in mig_dirs):
-        score += 25
+        score += 20
         hit.append("有 migration")
 
     if ((p / ".github" / "workflows").is_dir() or (p / ".husky").is_dir()
             or (p / ".pre-commit-config.yaml").is_file()
             or (p / ".gitlab-ci.yml").is_file()):
-        score += 20
+        score += 15
         hit.append("CI/hooks")
+
+    data_score, data_hit, data_meta = check_data_access(prof)
+    score += round(data_score * 0.25)
+    hit += data_hit
 
     if score == 0:
         hit.append("缺护栏")
-    return min(score, 100), hit
+    return min(score, 100), hit, data_meta
 
 
 def check_fresh(prof: Profile):
@@ -888,6 +1065,67 @@ def check_fresh(prof: Profile):
 
 # ---------------------------------------------------------------- 汇总
 
+def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
+    """红旗：不是分数问题，是「现在就该停下来处理」的问题。
+
+    分数用来排序，红旗用来叫停。混在一起会让人对 72 分麻木，
+    却对「生产库没有只读保护」毫无反应。
+    """
+    p = prof.path
+    risks = []
+
+    has_real_env = any((p / n).is_file() for n in
+                       (".env", ".env.local", ".env.production", ".env.development"))
+    gi = read_text(p / ".gitignore", 200_000)
+    if has_real_env and not re.search(r"^\s*[./]*\.env", gi, re.MULTILINE):
+        risks.append({
+            "level": "high",
+            "title": "真实 .env 没进 .gitignore",
+            "why": "凭据可能已经进了 git 历史，补 .gitignore 只能止血，还得换密钥",
+        })
+
+    if data_meta.get("has_db") and not data_meta.get("has_channel"):
+        risks.append({
+            "level": "high",
+            "title": "有数据库，但没有查询入口",
+            "why": "agent 只能自己拼连接串直连生产，一次 UPDATE 就是事故",
+        })
+
+    if data_meta.get("has_db") and data_meta.get("has_channel") and not data_meta.get("has_readonly"):
+        risks.append({
+            "level": "med",
+            "title": "查询入口没写只读约束",
+            "why": "入口有了，但没有任何地方说明「只能读」，模型会认为写也是允许的",
+        })
+
+    if ctx_meta.get("refs", 0) >= 5 and ctx_meta.get("valid_ratio", 1.0) < 0.5:
+        risks.append({
+            "level": "med",
+            "title": "AGENTS.md 引用的路径半数不存在",
+            "why": "文档已经和代码脱节，会主动误导。过期文档比没有更糟",
+        })
+
+    if ctx_meta.get("lines", 0) > 300:
+        risks.append({
+            "level": "med",
+            "title": f"AGENTS.md {ctx_meta['lines']} 行",
+            "why": "每轮都占上下文，挤掉真正有用的内容，理解力反而下降",
+        })
+
+    has_mig = any((p / d).is_dir() for d in
+                  ("migrations", "db/migrate", "prisma/migrations", "alembic"))
+    has_ci = ((p / ".github" / "workflows").is_dir()
+              or (p / ".gitlab-ci.yml").is_file())
+    if has_mig and not has_ci:
+        risks.append({
+            "level": "low",
+            "title": "有 migration 但没有 CI",
+            "why": "改库没人拦，只能靠自觉",
+        })
+
+    return risks
+
+
 def audit_one(p: Path, cfg):
     prof = Profile(p, cfg["max_files"], set(cfg["ignore_dirs"]))
     kind = detect_kind(prof)
@@ -897,13 +1135,16 @@ def audit_one(p: Path, cfg):
     ctx_s, ctx_h, ctx_meta = check_context(prof)
     doc_s, doc_h = check_docs(prof)
     ops_s, ops_h = check_ops(prof)
-    gd_s, gd_h = check_guard(prof)
+    gd_s, gd_h, data_meta = check_guard(prof)
     fr_s, fr_h = check_fresh(prof)
 
     scores = {"run": run_s, "verify": ver_s, "context": ctx_s, "docs": doc_s,
               "ops": ops_s, "guard": gd_s, "fresh": fr_s}
     evidence = {"run": run_h, "verify": ver_h, "context": ctx_h, "docs": doc_h,
                 "ops": ops_h, "guard": gd_h, "fresh": fr_h}
+    # 展示时只留几条，带 ⚠ 的必须先露出来——那些才是要动手的
+    for _k, _hits in evidence.items():
+        evidence[_k] = sorted(_hits, key=lambda s: 0 if str(s).startswith("⚠") else 1)
     weights = cfg["weights"]
     na = set(DIM_NOT_APPLICABLE.get(kind, set()))
     eff = {k: w for k, w in weights.items() if k not in na}
@@ -950,6 +1191,8 @@ def audit_one(p: Path, cfg):
         "weakest": [(k, scores[k]) for k in weakest],
         "max_gain": round(max_gain, 1),
         "context_meta": ctx_meta,
+        "data": data_meta,
+        "risks": collect_risks(prof, ctx_meta, data_meta, scores, kind),
         "files": len(prof.rels),
         "truncated": prof.truncated,
         "main_lang": prof.main_lang,
@@ -968,6 +1211,19 @@ def render_md(results, root, cfg):
     L.append("> 分数测的不是「文件在不在」，是「agent 在这个项目里要跑几次冤枉路」。")
     L.append(f"> `run` 或 `verify` 低于阈值时总分被压到 {cfg['gate']['cap']} 以下——起不来、验不了，其余都是纸面。")
     L.append("")
+
+    all_risks = [(r["name"], x) for r in results for x in r.get("risks", [])]
+    if all_risks:
+        lvl = {"high": 0, "med": 1, "low": 2}
+        all_risks.sort(key=lambda t: lvl.get(t[1]["level"], 9))
+        L.append("## 风险（先看这个）")
+        L.append("")
+        L.append("这几条不是分数问题，是现在就该停下来处理的。")
+        L.append("")
+        for name, rk in all_risks:
+            tag = {"high": "**高**", "med": "中", "low": "低"}.get(rk["level"], "·")
+            L.append(f"- {tag} · `{name}` — {rk['title']}。{rk['why']}")
+        L.append("")
 
     L.append("## 总览")
     L.append("")
@@ -1009,8 +1265,12 @@ def render_md(results, root, cfg):
             L.append(f"| {DIM_LABELS[k]} | {r['scores'][k]} | {cfg['weights'][k]}% | {ev} |")
         if r["capped"]:
             L.append("")
-            L.append(f"**总分被压制**：加权 {r['weighted']}，因 " +
-                     "、".join(GATE_LABELS[g] for g in r["gates"]) + " 压到阈值以下。")
+            cap = cfg["gate"]["cap"]
+            why = "、".join(GATE_LABELS[g] for g in r["gates"])
+            if r["weighted"] >= cap:
+                L.append(f"**总分被压制**：加权 {r['weighted']}，因 {why} 压到 {cap} 以下。")
+            else:
+                L.append(f"**触发封顶**：因 {why}，上限 {cap}；当前加权 {r['weighted']}。")
     L.append("")
     return "\n".join(L)
 
