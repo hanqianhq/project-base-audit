@@ -26,7 +26,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -752,7 +752,10 @@ def _path_health(text: str, prof: "Profile"):
     uniq = list(dict.fromkeys(refs))[:40]
     alive, dead = 0, []
     for r in uniq:
-        rr = r.lstrip("./").rstrip("/")
+        rr = r
+        while rr.startswith("./"):
+            rr = rr[2:]
+        rr = rr.rstrip("/")
         ok = False
         if "/" not in rr:
             ok = rr in basenames or (root / rr).exists()
@@ -1137,7 +1140,10 @@ def check_guard(prof: Profile):
 
 def agent_harness(p: Path):
     """项目里给 agent 配的硬件：hooks、权限、项目级 skills / commands、MCP。"""
-    out = {"hooks": [], "deny": 0, "allow": 0, "skills": 0, "commands": 0, "mcp": False}
+    out = {
+        "hooks": [], "deny": 0, "allow": 0, "skills": 0, "commands": 0,
+        "rules": 0, "mcp": False, "skill_locations": [], "rule_locations": [],
+    }
     for f in (p / ".claude" / "settings.json", p / ".claude" / "settings.local.json"):
         cfg = read_json(f) or {}
         hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
@@ -1149,11 +1155,27 @@ def agent_harness(p: Path):
         out["allow"] += len(perm.get("allow") or [])
     if (p / ".codex" / "hooks.json").is_file() or (p / ".cursor" / "hooks.json").is_file():
         out["hooks"].append("codex/cursor hooks")
-    for d in (".claude/skills", ".agents/skills", ".codex/skills", ".cursor/skills"):
+    skill_dirs = (".agents/skills", ".dsh/skills", ".claude/skills",
+                  ".codex/skills", ".cursor/skills")
+    seen_skill_files = set()
+    for d in skill_dirs:
         sd = p / d
         if sd.is_dir():
             try:
-                out["skills"] += sum(1 for x in sd.iterdir() if (x / "SKILL.md").is_file())
+                count = 0
+                found_here = False
+                for x in sd.iterdir():
+                    skill_file = x / "SKILL.md"
+                    if not skill_file.is_file():
+                        continue
+                    found_here = True
+                    target = os.path.realpath(skill_file)
+                    if target not in seen_skill_files:
+                        seen_skill_files.add(target)
+                        count += 1
+                out["skills"] += count
+                if found_here:
+                    out["skill_locations"].append(d)
             except OSError:
                 pass
     for d in (".claude/commands", ".codex/prompts", ".cursor/commands"):
@@ -1161,6 +1183,19 @@ def agent_harness(p: Path):
         if sd.is_dir():
             try:
                 out["commands"] += sum(1 for x in sd.rglob("*.md"))
+            except OSError:
+                pass
+    rule_dirs = (".agents/rules", ".cursor/rules", ".windsurf/rules",
+                 ".amazonq/rules", ".continue/rules", ".github/instructions")
+    for d in rule_dirs:
+        sd = p / d
+        if sd.is_dir():
+            try:
+                count = sum(1 for x in sd.rglob("*")
+                            if x.is_file() and x.suffix in (".md", ".mdc", ".txt"))
+                out["rules"] += count
+                if count:
+                    out["rule_locations"].append(d)
             except OSError:
                 pass
     out["mcp"] = (p / ".mcp.json").is_file() or (p / ".cursor" / "mcp.json").is_file()
@@ -1202,6 +1237,9 @@ def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
             "allow_rules": ag["allow"],
             "skills": ag["skills"],
             "commands": ag["commands"],
+            "rules": ag["rules"],
+            "skill_locations": ag["skill_locations"],
+            "rule_locations": ag["rule_locations"],
             "mcp": ag["mcp"],
         },
         "docs_index": any("有文档索引" in str(x) for x in evidence["docs"]),
@@ -1387,6 +1425,9 @@ def build_findings(risks, quality, kind, scores, capabilities):
         if scores.get("ops", 0) < 80 and not harness.get("skills"):
             add_gap("项目缺少高频流程 skill", "扫描未发现项目级 skills。",
                     "把发布、改库、外部接口或其他高频多步流程固化成项目 skill。")
+        if not harness.get("rules"):
+            add_gap("项目缺少跨工具常驻规则", "扫描未发现 .agents/rules 或其他工具的规则目录。",
+                    "建立一份规则正本，再按工具需要提供适配入口。")
 
     skill = []
     for warning in quality["warnings"]:
@@ -1590,14 +1631,14 @@ def build_plan(r, p: Path):
     stakes = (data.get("has_db") or (p / ".env.example").is_file() or r["files"] > 200
               or len(git["hot_files"]) >= 3)
     if stakes and not ag["hooks"]:
-        add("guard", "配 agent hooks", [".claude/settings.json"],
+        add("guard", "配 agent hooks", ["项目工具对应的 hooks 配置"],
             "改完自动跑快速检查；拦危险命令（rm -rf、git push -f、直连生产库）",
             "guard 证据出现「agent hooks」")
     if stakes and not ag["deny"]:
-        add("guard", "配 agent 拒绝规则", [".claude/settings.json: permissions.deny"],
+        add("guard", "配 agent 拒绝规则", ["项目工具对应的权限配置"],
             "读 .env、强推、删库这类操作在工具层拒绝，不靠 agent 自觉", "guard 证据出现「拒绝规则」")
     if stakes and not ag["skills"] and s["ops"] < 80:
-        add("ops", "把高频流程做成项目 skill", [".claude/skills/<name>/SKILL.md"],
+        add("ops", "把高频流程做成项目 skill", [".agents/skills/<name>/SKILL.md"],
             "发版、加接口、改表这类多步流程，每次都要重新解释", "ops 证据出现「项目 skills」")
     if s["docs"] < 60:
         add("docs", "补文档索引", ["docs/README.md"],
@@ -1627,6 +1668,8 @@ def build_bootstrap_contract(plan):
         missing.append("agent_deny_rules")
     if not harness.get("skills"):
         missing.append("project_skills")
+    if not harness.get("rules"):
+        missing.append("agent_rules")
     if not caps.get("docs_index"):
         missing.append("docs_index")
 

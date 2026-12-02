@@ -144,6 +144,8 @@ python3 <本 skill 目录>/scripts/audit.py --root <项目目录> --plan
 
 JSON 结果里的 `capabilities` 是给 agent 和后续工具用的机器摘要。先读取它决定下一步是否已有启动、验证、只读数据入口、hooks、skills、文档索引和 CI，再结合分数选择补强动作。`capabilities` 只代表扫描证据，不等于已经运行成功。
 
+兼容多个开发工具时，把 `.agents/skills` 和 `.agents/rules` 作为项目正本。扫描器会同时识别 DSH 的 `.dsh/skills`、Claude 的 `.claude/skills`、Codex 的 `.codex/skills`、Cursor 的 `.cursor/skills` 和对应规则目录。优先复用同一份 skill 内容，再为工具提供适配入口，不要维护多份容易漂移的正文。
+
 需要把项目交给另一个 agent 建设时使用 `--bootstrap --format json`。先读取 `audit_quality` 和四类归属发现，再读取 `bootstrap_contract` 的缺少能力与候选文件。合同的 `write_policy` 为 `plan_only`，任何项目写入都需要单独授权。
 
 ---

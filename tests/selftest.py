@@ -145,6 +145,7 @@ def build_samples(root: Path):
         "- 路由 `/recharge/*`、`/ledger/*`、`/pool/*`、`/api/:id` 不要改名，否则外链会挂。",
         "- 入口 `App.tsx`，接口集中在 `src/lib/api.ts`，不要在组件里直接 fetch。",
         "- 页面在 `src/pages/`。",
+        "- 规则正本在 `.agents/rules/project.md`。",
     ]))
     w(rt, "CLAUDE.md", "# 另一套规则\n- 完全不同的内容\n- 再来一条\n")
     w(rt, ".claude/settings.json", json.dumps({
@@ -152,6 +153,13 @@ def build_samples(root: Path):
             {"type": "command", "command": "npx tsc --noEmit"}]}]},
         "permissions": {"deny": ["Read(./.env)", "Bash(git push --force:*)"]}}))
     w(rt, ".claude/skills/release/SKILL.md", "---\nname: release\n---\n")
+    w(rt, ".agents/rules/project.md", "- 规则正本\n")
+    w(rt, ".agents/skills/dsh-release/SKILL.md", "---\nname: dsh-release\n---\n")
+    try:
+        (rt / ".dsh" / "skills").mkdir(parents=True, exist_ok=True)
+        os.symlink("../../.agents/skills/dsh-release", rt / ".dsh" / "skills" / "dsh-release")
+    except OSError:
+        pass
 
 
 def run_audit(root: Path, *extra):
@@ -251,6 +259,10 @@ def main():
         gev = " ".join(ra["evidence"]["guard"])
         check("hooks" in gev and "拒绝规则" in gev, "guard 认出 hooks 和拒绝规则")
         check("skills" in " ".join(ra["evidence"]["ops"]), "ops 认出项目 skills")
+        harness = ra["capabilities"]["agent_harness"]
+        check(harness["rules"] == 1, "识别项目规则正本")
+        check(".dsh/skills" in harness["skill_locations"], "识别 DSH 项目 skill 入口")
+        check(harness["skills"] == 2, "跨工具软链接不应重复计算 skill")
 
         print("\n处方 --plan：")
         pp = subprocess.run(

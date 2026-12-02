@@ -80,6 +80,8 @@ python3 scripts/audit.py --root ~/code/my-app --bootstrap --format json --out ag
 
 JSON 输出除了分数和风险，还包含 `capabilities`。它记录扫描到的启动、验证、数据只读入口、agent hooks、项目 skills、文档索引、migration 和 CI 证据，供后续基建处方或其他 agent 直接消费。能力摘要描述扫描到的入口，不代表命令已经在当前环境成功执行。
 
+Agent 兼容性按能力发现，不把某个工具当成唯一标准。扫描器识别 `.agents/skills`、`.dsh/skills`、`.claude/skills`、`.codex/skills`、`.cursor/skills`，以及 `.agents/rules`、`.cursor/rules` 等规则目录。项目可以维护一份正本，再用软链接或工具适配目录暴露给不同 agent。
+
 结果还会区分 `skill_findings`、`project_findings`、`interaction_findings` 和 `verification_needed`。扫描器覆盖不足先归到 skill，项目确实缺少的入口归到项目，通用规则和项目特殊结构之间的适配问题归到交互，证据不足的内容保留为待复核。
 
 ---
