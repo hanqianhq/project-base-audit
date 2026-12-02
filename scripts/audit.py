@@ -1202,6 +1202,30 @@ def agent_harness(p: Path):
     return out
 
 
+def release_capabilities(prof: Profile):
+    """识别发布后验证和回滚证据，不执行发布。"""
+    workflow_files = [prof.path / rel for rel in prof.rels
+                      if re.search(r"(^|/)\.github/workflows/[^/]+\.(yml|yaml)$", rel)]
+    text = "\n".join(read_text(f, 200_000) for f in workflow_files)
+    if not workflow_files:
+        return {
+            "workflow": False, "post_deploy_smoke": False, "readiness": False,
+            "rollback": False, "summary": False, "workflows": [],
+        }
+    return {
+        "workflow": True,
+        "post_deploy_smoke": bool(re.search(
+            r"(smoke|post.?deploy|公网.*(health|bundle)|health.*bundle)", text, re.IGNORECASE)),
+        "readiness": bool(re.search(
+            r"(readiness|rollout\s+status|minReadySeconds|/ready\b)", text, re.IGNORECASE)),
+        "rollback": bool(re.search(
+            r"(rollback|roll.?back|restore|previous[_ -]?bundle|prev[_ -]?web)", text, re.IGNORECASE)),
+        "summary": bool(re.search(
+            r"(GITHUB_STEP_SUMMARY|release summary|发布摘要)", text, re.IGNORECASE)),
+        "workflows": [str(f.relative_to(prof.path)) for f in workflow_files],
+    }
+
+
 def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
     """把启发式证据压成稳定的能力摘要，供 agent 和后续工具消费。
 
@@ -1209,6 +1233,7 @@ def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
     只记录扫描到的入口和它们的证据。
     """
     ag = agent_harness(prof.path)
+    release = release_capabilities(prof)
     return {
         "project": {
             "kind": kind,
@@ -1245,6 +1270,7 @@ def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
         "docs_index": any("有文档索引" in str(x) for x in evidence["docs"]),
         "migration": any("有 migration" in str(x) for x in evidence["guard"]),
         "ci": any("CI/hooks" in str(x) for x in evidence["guard"]),
+        "release": release,
     }
 
 
@@ -1428,6 +1454,11 @@ def build_findings(risks, quality, kind, scores, capabilities):
         if not harness.get("rules"):
             add_gap("项目缺少跨工具常驻规则", "扫描未发现 .agents/rules 或其他工具的规则目录。",
                     "建立一份规则正本，再按工具需要提供适配入口。")
+
+    release = capabilities.get("release", {})
+    if release.get("workflow") and not release.get("post_deploy_smoke"):
+        add_gap("发布后缺少可执行冒烟验证", "发现 CI workflow，但没有识别到部署后的 smoke、health 或公网 bundle 验证。",
+                "发布任务必须在真实入口上验证 readiness、关键业务路径和回滚结果。")
 
     skill = []
     for warning in quality["warnings"]:
@@ -1672,6 +1703,9 @@ def build_bootstrap_contract(plan):
         missing.append("agent_rules")
     if not caps.get("docs_index"):
         missing.append("docs_index")
+    release = caps.get("release", {})
+    if release.get("workflow") and not release.get("post_deploy_smoke"):
+        missing.append("release_verify")
 
     return {
         "schema_version": 1,

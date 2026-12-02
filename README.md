@@ -82,6 +82,8 @@ JSON 输出除了分数和风险，还包含 `capabilities`。它记录扫描到
 
 Agent 兼容性按能力发现，不把某个工具当成唯一标准。扫描器识别 `.agents/skills`、`.dsh/skills`、`.claude/skills`、`.codex/skills`、`.cursor/skills`，以及 `.agents/rules`、`.cursor/rules` 等规则目录。项目可以维护一份正本，再用软链接或工具适配目录暴露给不同 agent。
 
+`capabilities.release` 会记录 CI workflow、readiness、发布后 smoke、回滚和发布摘要证据。它只检查配置和脚本文本，不执行发布，也不把“有 health 检查”自动当成业务验证通过。
+
 结果还会区分 `skill_findings`、`project_findings`、`interaction_findings` 和 `verification_needed`。扫描器覆盖不足先归到 skill，项目确实缺少的入口归到项目，通用规则和项目特殊结构之间的适配问题归到交互，证据不足的内容保留为待复核。
 
 ---

@@ -218,6 +218,9 @@ def main():
         check(caps["agent_harness"]["skills"] == 0,
               "没有项目 skill 时能力摘要应为 0")
         check(caps["ci"] is True, "隐藏的 .github 配置应被识别为 CI")
+        check(caps["release"]["workflow"] is True, "识别发布 workflow")
+        check(caps["release"]["post_deploy_smoke"] is False,
+              "没有发布后冒烟时应保留缺口")
         check(res["good-app"]["audit_quality"]["complete"] is True,
               "完整扫描应标记 skill 扫描质量正常")
         good_project_findings = res["good-app"]["findings"]["project_findings"]
