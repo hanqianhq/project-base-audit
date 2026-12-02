@@ -26,7 +26,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -1320,6 +1320,113 @@ def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
     return risks
 
 
+def build_audit_quality(prof: Profile, cfg):
+    """报告扫描器自身的可信度，避免把扫描缺口归因给项目。"""
+    warnings = []
+    if prof.truncated:
+        warnings.append({
+            "code": "scan_truncated",
+            "title": "扫描达到文件上限",
+            "detail": f"已扫描 {len(prof.rels)} 个文件，上限为 {cfg['max_files']}。",
+            "next_action": "提高 max_files，或把生成目录加入 ignore_dirs 后重跑。",
+        })
+    if prof.errors:
+        warnings.append({
+            "code": "scan_access_errors",
+            "title": "部分路径无法读取",
+            "detail": f"扫描遇到 {prof.errors} 个读取错误。",
+            "next_action": "确认目录权限后重跑，避免把未读到的内容当成缺失。",
+        })
+    return {
+        "complete": not warnings,
+        "files_scanned": len(prof.rels),
+        "max_files": cfg["max_files"],
+        "warnings": warnings,
+    }
+
+
+def build_findings(risks, quality, kind, scores, capabilities):
+    """把发现按责任归属分组，供人和后续 agent 选择正确的修复对象。"""
+    project = []
+    for risk in risks:
+        project.append({
+            "owner": "project",
+            "severity": risk["level"],
+            "title": risk["title"],
+            "evidence": risk["why"],
+            "confidence": "high",
+            "next_action": "在项目内补齐对应入口、规则或护栏。",
+        })
+
+    def add_gap(title, evidence, next_action):
+        project.append({
+            "owner": "project",
+            "severity": "med",
+            "title": title,
+            "evidence": evidence,
+            "confidence": "medium",
+            "next_action": next_action,
+        })
+
+    if scores.get("verify", 0) < 60:
+        add_gap("快速验证入口不足", f"verify 当前为 {scores['verify']}/100。",
+                "补充单文件测试、快速检查或 smoke 入口，并在项目规则中写明用法。")
+    if scores.get("ops", 0) < 60:
+        add_gap("统一操作入口不足", f"ops 当前为 {scores['ops']}/100。",
+                "把高频启动、测试、查询或排障流程收成稳定的项目命令。")
+
+    harness = capabilities.get("agent_harness", {})
+    data = capabilities.get("data_read", {})
+    if data.get("database_detected") or capabilities.get("project", {}).get("files", 0) > 200:
+        if not harness.get("hooks"):
+            add_gap("项目缺少 agent hooks", "扫描未发现项目级 hooks。",
+                    "增加只运行快速检查的项目 hooks，并保留完整检查入口。")
+        if not harness.get("deny_rules"):
+            add_gap("项目缺少 agent 拒绝规则", "扫描未发现工具层 deny rules。",
+                    "在项目 agent 配置中拒绝读取敏感文件和执行高风险命令。")
+        if scores.get("ops", 0) < 80 and not harness.get("skills"):
+            add_gap("项目缺少高频流程 skill", "扫描未发现项目级 skills。",
+                    "把发布、改库、外部接口或其他高频多步流程固化成项目 skill。")
+
+    skill = []
+    for warning in quality["warnings"]:
+        skill.append({
+            "owner": "skill",
+            "severity": "med",
+            "title": warning["title"],
+            "evidence": warning["detail"],
+            "confidence": "high",
+            "next_action": warning["next_action"],
+        })
+
+    interaction = []
+    verification = []
+    if kind == "unknown":
+        interaction.append({
+            "owner": "both",
+            "severity": "med",
+            "title": "项目类型未能确认",
+            "evidence": "通用项目标记和语言兜底都没有给出明确类型。",
+            "confidence": "high",
+            "next_action": "补充项目 profile 或增加通用识别规则后重跑。",
+        })
+    if quality["warnings"]:
+        verification.append({
+            "owner": "both",
+            "title": "当前分数和缺口需要在完整扫描后复核",
+            "evidence": "扫描质量存在警告，启发式结果不应直接转成项目改动。",
+            "confidence": "high",
+            "next_action": "先消除扫描质量警告，再决定是否修改项目。",
+        })
+
+    return {
+        "skill_findings": skill,
+        "project_findings": project,
+        "interaction_findings": interaction,
+        "verification_needed": verification,
+    }
+
+
 def audit_one(p: Path, cfg):
     prof = Profile(p, cfg["max_files"], set(cfg["ignore_dirs"]))
     kind = detect_kind(prof)
@@ -1371,6 +1478,11 @@ def audit_one(p: Path, cfg):
     weakest = sorted(eff.keys(), key=lambda k: scores[k])[:2]
     max_gain = max(eff[k] * (100 - scores[k]) / 100.0 for k in eff)
 
+    risks = collect_risks(prof, ctx_meta, data_meta, scores, kind)
+    quality = build_audit_quality(prof, cfg)
+    capabilities = build_capabilities(prof, kind, scores, evidence, data_meta)
+    findings = build_findings(risks, quality, kind, scores, capabilities)
+
     return {
         "name": p.name,
         "path": str(p),
@@ -1386,11 +1498,13 @@ def audit_one(p: Path, cfg):
         "max_gain": round(max_gain, 1),
         "context_meta": ctx_meta,
         "data": data_meta,
-        "risks": collect_risks(prof, ctx_meta, data_meta, scores, kind),
+        "risks": risks,
+        "audit_quality": quality,
+        "findings": findings,
         "files": len(prof.rels),
         "truncated": prof.truncated,
         "main_lang": prof.main_lang,
-        "capabilities": build_capabilities(prof, kind, scores, evidence, data_meta),
+        "capabilities": capabilities,
     }
 
 
@@ -1489,15 +1603,84 @@ def build_plan(r, p: Path):
         add("docs", "补文档索引", ["docs/README.md"],
             "agent 不知道去哪查，只能全文 grep", "docs ≥ 70")
 
-    return {"name": r["name"], "path": r["path"], "score": r["score"], "band": r["band"],
-            "steps": steps, "harness": ag, "capabilities": r.get("capabilities", {}),
-            "git": git}
+    return {"mode": "plan", "name": r["name"], "path": r["path"], "score": r["score"],
+            "band": r["band"], "steps": steps, "harness": ag,
+            "capabilities": r.get("capabilities", {}),
+            "audit_quality": r.get("audit_quality", {}),
+            "findings": r.get("findings", {}), "git": git}
+
+
+def build_bootstrap_contract(plan):
+    """生成通用基建合同草案，不写入目标项目。"""
+    caps = plan.get("capabilities", {})
+    missing = []
+    for key in ("run", "verify"):
+        if not caps.get(key, {}).get("available"):
+            missing.append(key)
+    data = caps.get("data_read", {})
+    if data.get("database_detected") and not data.get("entrypoint_detected"):
+        missing.append("data_read")
+    harness = caps.get("agent_harness", {})
+    if not harness.get("hooks"):
+        missing.append("agent_hooks")
+    if not harness.get("deny_rules"):
+        missing.append("agent_deny_rules")
+    if not harness.get("skills"):
+        missing.append("project_skills")
+    if not caps.get("docs_index"):
+        missing.append("docs_index")
+
+    return {
+        "schema_version": 1,
+        "project": {
+            "name": plan["name"],
+            "path": plan["path"],
+            "kind": caps.get("project", {}).get("kind"),
+        },
+        "detected": caps,
+        "missing_capabilities": missing,
+        "candidate_files": sorted({f for step in plan["steps"] for f in step["files"]}),
+        "write_policy": "plan_only",
+    }
 
 
 def render_plan(plan):
-    L = [f"# 补强处方 · {plan['name']}（当前 {plan['score']} 分 · {plan['band']}）", "",
+    title = "Agent 基建草案" if plan.get("mode") == "bootstrap" else "补强处方"
+    L = [f"# {title} · {plan['name']}（当前 {plan['score']} 分 · {plan['band']}）", "",
          f"`{plan['path']}`", "",
          "> 这是草案，不会改任何文件。逐条确认后再动手，补完重跑一次体检对比分数。", ""]
+    quality = plan.get("audit_quality", {})
+    if quality.get("warnings"):
+        L.append("## Skill 扫描质量")
+        L.append("")
+        for warning in quality["warnings"]:
+            L.append(f"- **{warning['title']}**：{warning['detail']} {warning['next_action']}")
+        L.append("")
+
+    findings = plan.get("findings", {})
+    for heading, key in (("Skill 问题", "skill_findings"),
+                         ("项目问题", "project_findings"),
+                         ("交互问题", "interaction_findings"),
+                         ("需要复核", "verification_needed")):
+        items = findings.get(key) or []
+        if not items:
+            continue
+        L.append(f"## {heading}")
+        L.append("")
+        for item in items:
+            L.append(f"- **{item['title']}**（负责人：{item['owner']}，置信度：{item['confidence']}）")
+            L.append(f"  - 证据：{item['evidence']}")
+            L.append(f"  - 下一步：{item['next_action']}")
+        L.append("")
+
+    if plan.get("bootstrap_contract"):
+        contract = plan["bootstrap_contract"]
+        L.append("## 基建合同草案")
+        L.append("")
+        L.append("- 缺少能力：" + ("、".join(contract["missing_capabilities"]) or "无"))
+        L.append("- 候选文件：" + ("、".join(contract["candidate_files"]) or "无"))
+        L.append("- 写入策略：只出草案")
+        L.append("")
     L.append("## 动作清单（按顺序做）")
     L.append("")
     for i, st in enumerate(plan["steps"], 1):
@@ -1532,6 +1715,29 @@ def render_md(results, root, cfg):
     L.append("> 分数测的不是「文件在不在」，是「agent 在这个项目里要跑几次冤枉路」。")
     L.append(f"> `run` 或 `verify` 低于阈值时总分被压到 {cfg['gate']['cap']} 以下——起不来、验不了，其余都是纸面。")
     L.append("")
+
+    quality_rows = [(r["name"], w) for r in results
+                    for w in r.get("audit_quality", {}).get("warnings", [])]
+    if quality_rows:
+        L.append("## Skill 扫描质量")
+        L.append("")
+        L.append("这些提示描述扫描器的覆盖范围，不能直接当作项目缺陷。")
+        L.append("")
+        for name, warning in quality_rows:
+            L.append(f"- `{name}`：**{warning['title']}**。{warning['detail']} {warning['next_action']}")
+        L.append("")
+
+    grouped = (("项目问题", "project_findings"), ("交互问题", "interaction_findings"),
+               ("需要复核", "verification_needed"))
+    for heading, key in grouped:
+        rows = [(r["name"], item) for r in results for item in r.get("findings", {}).get(key, [])]
+        if not rows:
+            continue
+        L.append(f"## {heading}")
+        L.append("")
+        for name, item in rows:
+            L.append(f"- `{name}`：**{item['title']}**（负责人：{item['owner']}，置信度：{item['confidence']}）。{item['next_action']}")
+        L.append("")
 
     all_risks = [(r["name"], x) for r in results for x in r.get("risks", [])]
     if all_risks:
@@ -1626,6 +1832,8 @@ def main():
     ap.add_argument("--config", default="", help="配置文件（JSON），覆盖权重/阈值/忽略目录")
     ap.add_argument("--plan", action="store_true",
                     help="对 --root 指向的单个项目输出补强处方（含 git 修复记录），不改文件")
+    ap.add_argument("--bootstrap", action="store_true",
+                    help="生成通用 Agent 基建合同和补强草案，不改文件")
     ap.add_argument("--version", action="version", version=f"audit {VERSION}")
     args = ap.parse_args()
 
@@ -1643,8 +1851,11 @@ def main():
         print(f"路径不存在: {root}", file=sys.stderr)
         return 2
 
-    if args.plan:
+    if args.plan or args.bootstrap:
         plan = build_plan(audit_one(root, cfg), root)
+        if args.bootstrap:
+            plan["mode"] = "bootstrap"
+            plan["bootstrap_contract"] = build_bootstrap_contract(plan)
         body = (json.dumps(plan, ensure_ascii=False, indent=2) if args.format == "json"
                 else render_plan(plan))
         if args.out:

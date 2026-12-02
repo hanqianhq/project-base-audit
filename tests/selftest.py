@@ -210,6 +210,14 @@ def main():
         check(caps["agent_harness"]["skills"] == 0,
               "没有项目 skill 时能力摘要应为 0")
         check(caps["ci"] is True, "隐藏的 .github 配置应被识别为 CI")
+        check(res["good-app"]["audit_quality"]["complete"] is True,
+              "完整扫描应标记 skill 扫描质量正常")
+        good_project_findings = res["good-app"]["findings"]["project_findings"]
+        check(not any(x["severity"] == "high" for x in good_project_findings),
+              "合规项目不应产生高风险项目问题")
+        check(set(res["nopipe"]["findings"]) == {
+            "skill_findings", "project_findings", "interaction_findings",
+            "verification_needed"}, "结果应按责任归属分组")
 
         print("\n门槛规则：")
         check(res["mid-app"]["capped"] is True, "mid 缺测试应被门槛压分")
@@ -255,6 +263,17 @@ def main():
         check("hooks" in titles, "缺 hooks 时处方里有配 hooks")
         check("测试" in titles, "缺验证时处方里有测试入口")
         check("只读查询" in titles, "有库无入口时处方第一条是只读查询入口")
+
+        print("\nbootstrap：")
+        bp = subprocess.run(
+            [sys.executable, str(AUDIT), "--root", str(tmp / "nopipe"), "--bootstrap",
+             "--format", "json"], capture_output=True, text=True, encoding="utf-8")
+        bootstrap = json.loads(bp.stdout) if bp.returncode == 0 else {}
+        check(bootstrap.get("mode") == "bootstrap", "bootstrap 输出应标记模式")
+        check(bootstrap.get("bootstrap_contract", {}).get("write_policy") == "plan_only",
+              "bootstrap 默认只出草案")
+        check("run" in bootstrap.get("bootstrap_contract", {}).get("detected", {}),
+              "bootstrap 合同应携带检测能力")
 
         print("\nHTML 报告：")
         hp = tmp / "report.html"

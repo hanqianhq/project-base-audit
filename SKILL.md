@@ -55,6 +55,7 @@ python3 <本 skill 目录>/scripts/audit.py --root <目录> --format html --open
 | `--config cfg.json` | 覆盖权重 / 阈值 / 忽略目录，只写要改的键 |
 | `--json r.json` | 额外落一份 JSON，便于后续处理 |
 | `--plan` | `--root` 指向单个项目时，输出补强处方，见第三步 |
+| `--bootstrap` | 输出通用 Agent 基建合同和补强草案，默认只出计划，不写项目 |
 
 把 `--root` 定在**项目的上一层**，别直接指到某个项目——它自己会识别边界。识别依据是 `.git`、包管理文件、构建文件、有入口的脚本目录；`node_modules`、`.venv`、`dist` 这类噪声自动跳过。
 
@@ -71,6 +72,8 @@ python3 <本 skill 目录>/scripts/audit.py --root <目录> --format html --open
 ### 第二步 · 读
 
 **先看风险，再看分数。**
+
+每次报告先分清责任归属。扫描器覆盖不足归到 `skill_findings`，项目缺少能力归到 `project_findings`，通用规则和项目结构之间的适配问题归到 `interaction_findings`，证据不足的内容归到 `verification_needed`。不要把 skill 的盲区直接当成项目缺陷。
 
 风险区列的是「现在会不会出事」，和项目做得好不好无关——一个 90 分的项目照样可能把生产密钥提交上去了。看到「有数据库，但没有查询入口」「真实 .env 没进 .gitignore」这类，先处理，别管分数。
 
@@ -140,6 +143,8 @@ python3 <本 skill 目录>/scripts/audit.py --root <项目目录> --plan
 **不要**把 JSON 原样贴出来，不要逐维度念一遍分数——那些是证据，不是结论。
 
 JSON 结果里的 `capabilities` 是给 agent 和后续工具用的机器摘要。先读取它决定下一步是否已有启动、验证、只读数据入口、hooks、skills、文档索引和 CI，再结合分数选择补强动作。`capabilities` 只代表扫描证据，不等于已经运行成功。
+
+需要把项目交给另一个 agent 建设时使用 `--bootstrap --format json`。先读取 `audit_quality` 和四类归属发现，再读取 `bootstrap_contract` 的缺少能力与候选文件。合同的 `write_policy` 为 `plan_only`，任何项目写入都需要单独授权。
 
 ---
 
