@@ -26,7 +26,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -692,36 +692,55 @@ def _read_agent_doc(p: Path):
     return None, ""
 
 
-def _path_health(text: str, root: Path):
+_SRC_SUFFIX_RE = re.compile(
+    r"\.(ts|tsx|js|jsx|mjs|cjs|vue|py|go|rs|sql|json|ya?ml|toml|md|sh|css|scss)$")
+
+
+def _looks_like_path(s: str) -> bool:
+    """反引号里的东西是不是文件路径。
+
+    排除掉的都是实测误报来源：网页路由（`/recharge/*`、`/api/:id`）、
+    URL、命令行、通配和占位符。这些不是文件，拿去查存在性只会制造假红旗。
+    """
+    if not s or " " in s or s.startswith("~"):
+        return False
+    if re.search(r"[*?{}<>:$|=]", s) or "://" in s:
+        return False
+    if s.startswith(("/", "-", "@", "#", "npm", "pnpm", "make", "git")):
+        return False
+    if "/" in s:
+        return True
+    return bool(_SRC_SUFFIX_RE.search(s))
+
+
+def _path_health(text: str, prof: "Profile"):
     """文档里引用的路径，现在还有多少真实存在。
 
     这是比 mtime 更硬的新鲜度证据：mtime 会被 clone 重置，引用失效不会。
+    只写文件名（`App.tsx`）的引用，在仓库任意位置找到同名文件就算有效。
     """
-    refs = []
-    for raw in PATH_IN_BACKTICK_RE.findall(text):
-        s = raw.strip()
-        if not s or " " in s:
-            continue
-        # 只认看起来像路径的东西：含 /，或带已知源码后缀
-        if "/" not in s and not re.search(r"\.(ts|tsx|js|jsx|py|go|rs|sql|json|ya?ml|toml|md|sh)$", s):
-            continue
-        if s.startswith(("http://", "https://", "npm ", "pnpm ", "make ", "git ")):
-            continue
-        refs.append(s)
-
+    root = prof.path
+    refs = [raw.strip().rstrip(".,;，。；") for raw in PATH_IN_BACKTICK_RE.findall(text)]
+    refs = [s for s in refs if _looks_like_path(s)]
     if not refs:
-        return 0, 0.0
+        return 0, 0.0, []
 
+    basenames = {r.rsplit("/", 1)[-1] for r in prof.rels}
+    rels = set(prof.rels)
     uniq = list(dict.fromkeys(refs))[:40]
-    alive = 0
+    alive, dead = 0, []
     for r in uniq:
-        cand = (root / r.lstrip("/")).resolve() if not r.startswith("~") else None
-        try:
-            if cand is not None and str(cand).startswith(str(root.resolve())) and cand.exists():
-                alive += 1
-        except (OSError, ValueError):
-            continue
-    return len(uniq), (alive / len(uniq) if uniq else 0.0)
+        rr = r.lstrip("./").rstrip("/")
+        ok = False
+        if "/" not in rr:
+            ok = rr in basenames or (root / rr).exists()
+        else:
+            ok = rr in rels or (root / rr).exists() or any(x.endswith("/" + rr) for x in rels)
+        if ok:
+            alive += 1
+        else:
+            dead.append(r)
+    return len(uniq), alive / len(uniq), dead
 
 
 def check_context(prof: Profile):
@@ -734,7 +753,8 @@ def check_context(prof: Profile):
     if f is None:
         return 0, ["缺 AGENTS.md"], {
             "lines": 0, "signal_ratio": 0.0, "file": "", "refs": 0,
-            "valid_ratio": 0.0, "fences": 0, "bullets": 0, "lecture": 0,
+            "valid_ratio": 0.0, "dead_refs": [], "fences": 0, "bullets": 0,
+            "lecture": 0, "drift": "",
         }
 
     lines = [ln for ln in text.splitlines() if ln.strip()]
@@ -745,10 +765,15 @@ def check_context(prof: Profile):
     boiler = sum(1 for ln in lines if BOILERPLATE_RE.search(ln))
     fences = text.count("```") // 2
     bullets = len(re.findall(r"^\s*(?:[-*+]|\d+\.)\s+", text, re.MULTILINE))
-    n_refs, valid_ratio = _path_health(text, prof.path)
+    n_refs, valid_ratio, dead_refs = _path_health(text, prof)
     ratio = (signal / n) if n else 0.0
 
     score, hit = 25, [f.name, f"{n} 行"]
+    drift = _instruction_drift(prof.path)
+    if drift:
+        hit.append(f"⚠ {drift}")
+    if dead_refs:
+        hit.append("⚠ 失效路径：" + "、".join(f"`{x}`" for x in dead_refs[:3]))
 
     # 长度：150 行内不收费，150-300 半价，超过 300 开始反向
     if n <= 150:
@@ -796,11 +821,40 @@ def check_context(prof: Profile):
         score -= 8
         hit.append("⚠ 套话偏多")
 
+    if drift:
+        score -= 10
+
     return max(0, min(score, 100)), hit, {
         "lines": n, "signal_ratio": ratio, "file": str(f),
-        "refs": n_refs, "valid_ratio": valid_ratio,
+        "refs": n_refs, "valid_ratio": valid_ratio, "dead_refs": dead_refs,
         "fences": fences, "bullets": bullets, "lecture": lecture,
+        "drift": drift,
     }
+
+
+def _instruction_drift(p: Path) -> str:
+    """AGENTS.md 和 CLAUDE.md 同时存在、内容又各写各的，就是两份真相。
+
+    Claude Code 只读 CLAUDE.md，Codex / Cursor 读 AGENTS.md。两份各自演进，
+    换个工具 agent 就拿到另一套规则。合规写法：一份是正本，另一份是软链，
+    或只有一行 `@AGENTS.md` 引用。
+    """
+    a, c = p / "AGENTS.md", p / "CLAUDE.md"
+    if not (a.is_file() and c.is_file()):
+        return ""
+    try:
+        if a.resolve() == c.resolve():
+            return ""
+    except OSError:
+        return ""
+    ta, tc = read_text(a).strip(), read_text(c).strip()
+    if ta == tc:
+        return ""
+    if re.search(r"@AGENTS\.md|AGENTS\.md", tc) and len(tc.splitlines()) <= 15:
+        return ""
+    if re.search(r"@CLAUDE\.md|CLAUDE\.md", ta) and len(ta.splitlines()) <= 15:
+        return ""
+    return "AGENTS.md 与 CLAUDE.md 内容不一致（两份真相）"
 
 
 def check_docs(prof: Profile):
@@ -895,6 +949,15 @@ def check_ops(prof: Profile):
     if re.search(r"\b(db|psql|mysql|migrate|seed|schema|sqlite)\b", blob, re.IGNORECASE):
         score += 30
         hit.append("有 db 相关命令")
+
+    # 项目级 skill / 斜杠命令：把「怎么做某类事」固化成 agent 可直接调用的流程
+    ag = agent_harness(p)
+    if ag["skills"]:
+        score += 15
+        hit.append(f"项目 skills {ag['skills']} 个")
+    if ag["commands"]:
+        score += 10
+        hit.append(f"斜杠命令 {ag['commands']} 个")
 
     if score == 0:
         hit.append("缺统一入口")
@@ -1022,9 +1085,51 @@ def check_guard(prof: Profile):
     score += round(data_score * 0.25)
     hit += data_hit
 
+    # agent 护栏：写在配置里、由工具强制执行的规则。
+    # 文档里写「不要跑 rm -rf」是约定，hook / deny 规则才是真拦得住。
+    ag = agent_harness(p)
+    if ag["hooks"]:
+        score += 10
+        hit.append("agent hooks：" + "/".join(ag["hooks"][:3]))
+    if ag["deny"]:
+        score += 10
+        hit.append(f"agent 拒绝规则 {ag['deny']} 条")
+
     if score == 0:
         hit.append("缺护栏")
     return min(score, 100), hit, data_meta
+
+
+def agent_harness(p: Path):
+    """项目里给 agent 配的硬件：hooks、权限、项目级 skills / commands、MCP。"""
+    out = {"hooks": [], "deny": 0, "allow": 0, "skills": 0, "commands": 0, "mcp": False}
+    for f in (p / ".claude" / "settings.json", p / ".claude" / "settings.local.json"):
+        cfg = read_json(f) or {}
+        hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
+        for ev, items in hooks.items():
+            if items and ev not in out["hooks"]:
+                out["hooks"].append(ev)
+        perm = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+        out["deny"] += len(perm.get("deny") or [])
+        out["allow"] += len(perm.get("allow") or [])
+    if (p / ".codex" / "hooks.json").is_file() or (p / ".cursor" / "hooks.json").is_file():
+        out["hooks"].append("codex/cursor hooks")
+    for d in (".claude/skills", ".agents/skills", ".codex/skills", ".cursor/skills"):
+        sd = p / d
+        if sd.is_dir():
+            try:
+                out["skills"] += sum(1 for x in sd.iterdir() if (x / "SKILL.md").is_file())
+            except OSError:
+                pass
+    for d in (".claude/commands", ".codex/prompts", ".cursor/commands"):
+        sd = p / d
+        if sd.is_dir():
+            try:
+                out["commands"] += sum(1 for x in sd.rglob("*.md"))
+            except OSError:
+                pass
+    out["mcp"] = (p / ".mcp.json").is_file() or (p / ".cursor" / "mcp.json").is_file()
+    return out
 
 
 def check_fresh(prof: Profile):
@@ -1102,7 +1207,15 @@ def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
         risks.append({
             "level": "med",
             "title": "AGENTS.md 引用的路径半数不存在",
-            "why": "文档已经和代码脱节，会主动误导。过期文档比没有更糟",
+            "why": "文档已经和代码脱节，会主动误导。失效示例："
+                   + "、".join(ctx_meta.get("dead_refs", [])[:3]),
+        })
+
+    if ctx_meta.get("drift"):
+        risks.append({
+            "level": "med",
+            "title": "AGENTS.md 与 CLAUDE.md 各写各的",
+            "why": "换个工具 agent 就拿到另一套规则。留一份正本，另一份改成软链或一行 @AGENTS.md",
         })
 
     if ctx_meta.get("lines", 0) > 300:
@@ -1197,6 +1310,131 @@ def audit_one(p: Path, cfg):
         "truncated": prof.truncated,
         "main_lang": prof.main_lang,
     }
+
+
+# ---------------------------------------------------------------- 处方（--plan）
+
+FIX_COMMIT_RE = re.compile(
+    r"^(fix|hotfix|revert|bugfix)|修复|回滚|热修|紧急|线上|事故|误删|不要再", re.IGNORECASE)
+
+
+def mine_git_lessons(p: Path, limit: int = 15):
+    """从 git 历史挖 AGENTS.md 的原料：修复类提交，以及被反复改的文件。
+
+    这些是「踩过的坑」最直接的证据。模板人人会写，这些只有这个仓库有。
+    """
+    import subprocess
+    if not (p / ".git").exists():
+        return {"fixes": [], "hot_files": []}
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", str(p), *a], capture_output=True,
+                               text=True, encoding="utf-8", errors="ignore", timeout=20)
+            return r.stdout if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    fixes = []
+    for ln in git("log", "-n", "400", "--no-merges", "--format=%h\t%ad\t%s",
+                  "--date=short").splitlines():
+        parts = ln.split("\t", 2)
+        if len(parts) == 3 and FIX_COMMIT_RE.search(parts[2]):
+            fixes.append({"sha": parts[0], "date": parts[1], "subject": parts[2][:120]})
+        if len(fixes) >= limit:
+            break
+
+    churn = Counter()
+    for ln in git("log", "-n", "300", "--no-merges", "--name-only", "--format=").splitlines():
+        ln = ln.strip()
+        if ln and not re.search(r"(lock|\.lock|package-lock|pnpm-lock|yarn\.lock|\.md)$", ln):
+            churn[ln] += 1
+    hot = [{"file": f, "commits": c} for f, c in churn.most_common(8) if c >= 5]
+    return {"fixes": fixes, "hot_files": hot}
+
+
+def build_plan(r, p: Path):
+    """把体检结果翻成具体动作：每条都带要建/改的文件和验收方式。"""
+    s, ctx, data = r["scores"], r["context_meta"], r["data"]
+    ag = agent_harness(p)
+    steps = []
+
+    def add(dim, title, files, why, accept):
+        steps.append({"dim": dim, "title": title, "files": files, "why": why,
+                      "accept": accept})
+
+    if data.get("has_db") and not data.get("has_channel"):
+        add("guard", "建只读查询入口", ["scripts/db-query.*", "Makefile: db-query", "AGENTS.md 一行"],
+            "有库没入口，agent 会自己拼连接串直连", "风险区「有数据库，但没有查询入口」消失")
+    if ctx.get("drift"):
+        add("context", "合并 AGENTS.md / CLAUDE.md 为一份正本",
+            ["AGENTS.md（正本）", "CLAUDE.md → 一行 @AGENTS.md"],
+            "两份规则各自演进，换工具就换规则", "context 证据里不再出现「两份真相」")
+    if ctx.get("dead_refs"):
+        add("context", "修或删失效路径", ["AGENTS.md"],
+            "失效示例：" + "、".join(ctx["dead_refs"][:5]), "context 证据里不再有「失效路径」")
+    if ctx.get("lines", 0) > 150:
+        add("context", f"AGENTS.md 从 {ctx['lines']} 行砍到 150 行内",
+            ["AGENTS.md", "docs/（详细步骤移过去）"],
+            "按「不说 agent 会不会做错」逐条过", "行数 ≤150 且 context ≥ 70")
+    elif s["context"] < 40:
+        add("context", "写 80 行以内的 AGENTS.md", ["AGENTS.md", "CLAUDE.md → @AGENTS.md"],
+            "原料见下方 git 修复记录，不写技术栈介绍", "context ≥ 70")
+    if s["verify"] < 60:
+        add("verify", "加单文件测试入口 + 一键 check", ["Makefile: test / test-one / check"],
+            "改完 30 秒内知道对错", "verify ≥ 60，`make check` 一次通过")
+    has_run_entry = any(not str(h).startswith("⚠") and h != "有依赖清单"
+                        for h in r["evidence"]["run"])
+    if s["run"] < 60 and not has_run_entry and "run" not in DIM_NOT_APPLICABLE.get(r["kind"], set()):
+        add("run", "加一条启动命令", ["Makefile: dev"],
+            "agent 不用读 README 拼命令", "干净目录里 `make dev` 一次成功")
+
+    # agent 硬护栏只对「出事有代价」的项目开：有库、有凭据、或改动频繁
+    git = mine_git_lessons(p)
+    stakes = (data.get("has_db") or (p / ".env.example").is_file() or r["files"] > 200
+              or len(git["hot_files"]) >= 3)
+    if stakes and not ag["hooks"]:
+        add("guard", "配 agent hooks", [".claude/settings.json"],
+            "改完自动跑快速检查；拦危险命令（rm -rf、git push -f、直连生产库）",
+            "guard 证据出现「agent hooks」")
+    if stakes and not ag["deny"]:
+        add("guard", "配 agent 拒绝规则", [".claude/settings.json: permissions.deny"],
+            "读 .env、强推、删库这类操作在工具层拒绝，不靠 agent 自觉", "guard 证据出现「拒绝规则」")
+    if stakes and not ag["skills"] and s["ops"] < 80:
+        add("ops", "把高频流程做成项目 skill", [".claude/skills/<name>/SKILL.md"],
+            "发版、加接口、改表这类多步流程，每次都要重新解释", "ops 证据出现「项目 skills」")
+    if s["docs"] < 60:
+        add("docs", "补文档索引", ["docs/README.md"],
+            "agent 不知道去哪查，只能全文 grep", "docs ≥ 70")
+
+    return {"name": r["name"], "path": r["path"], "score": r["score"], "band": r["band"],
+            "steps": steps, "harness": ag, "git": git}
+
+
+def render_plan(plan):
+    L = [f"# 补强处方 · {plan['name']}（当前 {plan['score']} 分 · {plan['band']}）", "",
+         f"`{plan['path']}`", "",
+         "> 这是草案，不会改任何文件。逐条确认后再动手，补完重跑一次体检对比分数。", ""]
+    L.append("## 动作清单（按顺序做）")
+    L.append("")
+    for i, st in enumerate(plan["steps"], 1):
+        L.append(f"{i}. **{st['title']}**（{st['dim']}）")
+        L.append(f"   - 文件：{'；'.join(st['files'])}")
+        L.append(f"   - 为什么：{st['why']}")
+        L.append(f"   - 验收：{st['accept']}")
+    if not plan["steps"]:
+        L.append("没有需要补的。别再刷分，去建失败样本集。")
+    g = plan["git"]
+    if g["fixes"]:
+        L += ["", "## AGENTS.md 原料：最近的修复提交", "",
+              "逐条问：这个坑写一句话进 AGENTS.md，下一个 agent 还会踩吗？会踩就写。", ""]
+        L += [f"- `{x['sha']}` {x['date']} {x['subject']}" for x in g["fixes"]]
+    if g["hot_files"]:
+        L += ["", "## 改动最频繁的文件", "",
+              "反复改的地方通常有隐式耦合或反直觉规则，值得在 AGENTS.md 里点名。", ""]
+        L += [f"- `{x['file']}`（{x['commits']} 次）" for x in g["hot_files"]]
+    L.append("")
+    return "\n".join(L)
 
 
 # ---------------------------------------------------------------- 输出
@@ -1301,6 +1539,8 @@ def main():
     ap.add_argument("--out", default="", help="结果写入文件（默认 stdout）")
     ap.add_argument("--open", action="store_true", help="html 生成后用浏览器打开")
     ap.add_argument("--config", default="", help="配置文件（JSON），覆盖权重/阈值/忽略目录")
+    ap.add_argument("--plan", action="store_true",
+                    help="对 --root 指向的单个项目输出补强处方（含 git 修复记录），不改文件")
     ap.add_argument("--version", action="version", version=f"audit {VERSION}")
     args = ap.parse_args()
 
@@ -1317,6 +1557,17 @@ def main():
     if not root.exists():
         print(f"路径不存在: {root}", file=sys.stderr)
         return 2
+
+    if args.plan:
+        plan = build_plan(audit_one(root, cfg), root)
+        body = (json.dumps(plan, ensure_ascii=False, indent=2) if args.format == "json"
+                else render_plan(plan))
+        if args.out:
+            Path(args.out).expanduser().write_text(body, encoding="utf-8")
+            print(f"已写入 {args.out}")
+        else:
+            print(body)
+        return 0
 
     projects = discover(root, cfg["depth"], set(cfg["ignore_dirs"]))
     if args.only:

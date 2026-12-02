@@ -305,6 +305,57 @@ DB_READONLY_URL=postgres://readonly_user:***@host/db
 
 ---
 
+## agent 护栏 → 规则写进配置，不写进文档
+
+**症状**：AGENTS.md 里写了「不要强推」「改完要跑类型检查」，agent 照样忘。
+
+文档是约定，配置是强制。能用配置拦的，就别只写在文档里。
+
+### 1. 一份正本
+
+AGENTS.md 是正本（Codex、Cursor 等都读它）。CLAUDE.md 只留一行：
+
+```
+@AGENTS.md
+```
+
+两份各写各的，换个工具 agent 就拿到另一套规则。
+
+### 2. hooks：改完自动检查
+
+`.claude/settings.json`，提交进仓库，全组共用：
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{"matcher": "Edit|Write",
+      "hooks": [{"type": "command", "command": "make check-fast"}]}]
+  },
+  "permissions": {
+    "deny": ["Read(./.env)", "Read(./.env.*)", "Bash(git push --force:*)", "Bash(rm -rf:*)"]
+  }
+}
+```
+
+hook 命令必须**几秒内**跑完（只查改动的文件），慢了 agent 每改一次都要等。全量检查留给 `make check`。
+
+### 3. 项目 skill：固化多步流程
+
+每次都要重新解释的流程（发版、加一个接口、改表），写成 `.claude/skills/<名字>/SKILL.md`。和 AGENTS.md 的区别：
+
+| 放哪 | 内容 | 加载时机 |
+|---|---|---|
+| AGENTS.md | 每次都要知道的坑和禁令 | 每轮都加载 |
+| 项目 skill | 某类任务的完整步骤 | 用到时才加载 |
+
+所以长流程放 skill，AGENTS.md 只留一行「发版走 release skill」。这样 AGENTS.md 不会越写越长。
+
+**验收**：guard 证据出现「agent hooks」「拒绝规则」，ops 证据出现「项目 skills」。
+**成本**：1 小时。
+**什么时候别做**：项目只有你一个人偶尔改，hook 带来的等待比收益大。
+
+---
+
 ## 补完之后的下一步
 
 分数上 85 之后，边际收益断崖下降。**别继续刷分**，去做这两件事：

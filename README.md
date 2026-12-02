@@ -7,7 +7,7 @@
 这个工具扫一遍，把所有项目按「补一下能涨多少」排出来。
 
 ```bash
-python scripts/audit.py --root ~/code
+python3 scripts/audit.py --root ~/code
 ```
 
 ---
@@ -30,16 +30,16 @@ python scripts/audit.py --root ~/code
 git clone <this-repo> && cd project-base-audit
 
 # 扫描（默认输出 markdown）
-python scripts/audit.py --root ~/code
+python3 scripts/audit.py --root ~/code
 
 # 只看最烂的 5 个，落一份 JSON
-python scripts/audit.py --root ~/code --top 5 --json /tmp/r.json
+python3 scripts/audit.py --root ~/code --top 5 --json /tmp/r.json
 
 # 导出 CSV 丢进表格里排序
-python scripts/audit.py --root ~/code --format csv --out report.csv
+python3 scripts/audit.py --root ~/code --format csv --out report.csv
 
 # 换一套权重（团队里 agent 主要用来跑验证，不是写新功能）
-python scripts/audit.py --root ~/code --config my-weights.json
+python3 scripts/audit.py --root ~/code --config my-weights.json
 ```
 
 零依赖，Python 3.8+。一次遍历收集全部元信息，扫几十个项目通常在 1 秒内。
@@ -49,10 +49,19 @@ python scripts/audit.py --root ~/code --config my-weights.json
 想让它被 agent 自动调用（而不是每次手敲命令），放到 skills 目录：
 
 ```bash
-git clone <this-repo> ~/.workbuddy/skills/project-base-audit
+git clone https://github.com/hanqianhq/project-base-audit.git ~/.agents/skills/project-base-audit
+ln -s ~/.agents/skills/project-base-audit ~/.claude/skills/project-base-audit   # Claude Code
 ```
 
 之后直接说「给我这些项目做个基座体检」就会触发。`SKILL.md` 是给 agent 看的操作手册，`README.md`（本文件）是给人看的。
+
+### 对单个项目出处方
+
+```bash
+python3 scripts/audit.py --root ~/code/my-app --plan
+```
+
+输出要补的动作清单（每条带文件和验收方式），再附上 git 历史里的修复提交和改动最频繁的文件，当作写 AGENTS.md 的原料。只出草案，不改文件。
 
 ---
 
@@ -61,7 +70,7 @@ git clone <this-repo> ~/.workbuddy/skills/project-base-audit
 ### HTML 报告（推荐，首次体检用）
 
 ```bash
-python scripts/audit.py --root ~/code --format html --open
+python3 scripts/audit.py --root ~/code --format html --open
 ```
 
 生成一个自包含单文件，零外部依赖，双击就能看：
@@ -76,7 +85,7 @@ python scripts/audit.py --root ~/code --format html --open
 ### Markdown（终端里直接看）
 
 ```bash
-python scripts/audit.py --root ~/code
+python3 scripts/audit.py --root ~/code
 ```
 
 ```

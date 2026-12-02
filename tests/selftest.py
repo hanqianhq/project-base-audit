@@ -110,6 +110,26 @@ def build_samples(root: Path):
         "scripts": {"dev": "next dev"}}))
     w(root / "nopipe", "src/index.ts", "export {}\n")
 
+    # 路由与裸文件名不算失效路径；AGENTS/CLAUDE 各写各的要报；hooks 要认
+    rt = root / "routes-app"
+    w(rt, "package.json", json.dumps({
+        "name": "routes-app", "dependencies": {"vite": "5"},
+        "scripts": {"dev": "vite", "test": "vitest run"}}))
+    w(rt, "src/pages/App.tsx", "export {}\n")
+    w(rt, "src/lib/api.ts", "export {}\n")
+    w(rt, "AGENTS.md", "\n".join([
+        "# routes-app",
+        "- 路由 `/recharge/*`、`/ledger/*`、`/pool/*`、`/api/:id` 不要改名，否则外链会挂。",
+        "- 入口 `App.tsx`，接口集中在 `src/lib/api.ts`，不要在组件里直接 fetch。",
+        "- 页面在 `src/pages/`。",
+    ]))
+    w(rt, "CLAUDE.md", "# 另一套规则\n- 完全不同的内容\n- 再来一条\n")
+    w(rt, ".claude/settings.json", json.dumps({
+        "hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [
+            {"type": "command", "command": "npx tsc --noEmit"}]}]},
+        "permissions": {"deny": ["Read(./.env)", "Bash(git push --force:*)"]}}))
+    w(rt, ".claude/skills/release/SKILL.md", "---\nname: release\n---\n")
+
 
 def run_audit(root: Path):
     out = subprocess.run(
@@ -129,7 +149,7 @@ def main():
         res = run_audit(tmp)
 
         print("发现项目：")
-        check(len(res) == 8, f"应发现 8 个项目，实际 {len(res)}")
+        check(len(res) == 9, f"应发现 9 个项目，实际 {len(res)}")
 
         print("\n类型识别：")
         for name, want in (("good-app", "web-app"), ("mid-app", "node-service"),
@@ -165,6 +185,28 @@ def main():
         nt = [x["title"] for x in res["nopipe"]["risks"]]
         check(any("查询入口" in t for t in nt), "识别出有库无查询通道")
         check(res["good-app"]["risks"] == [], "合规项目不应有红旗")
+
+        print("\n路径误报与 agent 护栏：")
+        ra = res["routes-app"]
+        check(ra["context_meta"]["dead_refs"] == [],
+              f"路由/裸文件名不应算失效，实际 {ra['context_meta']['dead_refs']}")
+        rt_titles = [x["title"] for x in ra["risks"]]
+        check(not any("路径" in t for t in rt_titles), "不应报路径失效红旗")
+        check(any("CLAUDE" in t for t in rt_titles), "识别出 AGENTS.md 与 CLAUDE.md 各写各的")
+        gev = " ".join(ra["evidence"]["guard"])
+        check("hooks" in gev and "拒绝规则" in gev, "guard 认出 hooks 和拒绝规则")
+        check("skills" in " ".join(ra["evidence"]["ops"]), "ops 认出项目 skills")
+
+        print("\n处方 --plan：")
+        pp = subprocess.run(
+            [sys.executable, str(AUDIT), "--root", str(tmp / "nopipe"), "--plan",
+             "--format", "json"], capture_output=True, text=True, encoding="utf-8")
+        plan = json.loads(pp.stdout) if pp.returncode == 0 else {}
+        titles = " ".join(s["title"] for s in plan.get("steps", []))
+        check("AGENTS.md" in titles, "缺上下文时处方里有写 AGENTS.md")
+        check("hooks" in titles, "缺 hooks 时处方里有配 hooks")
+        check("测试" in titles, "缺验证时处方里有测试入口")
+        check("只读查询" in titles, "有库无入口时处方第一条是只读查询入口")
 
         print("\nHTML 报告：")
         hp = tmp / "report.html"

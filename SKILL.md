@@ -25,8 +25,10 @@ agent_created: true
 ### 第一步 · 扫
 
 ```bash
-python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> --format html --open
+python3 <本 skill 目录>/scripts/audit.py --root <目录> --format html --open
 ```
+
+`<本 skill 目录>` 就是这份 SKILL.md 所在的目录。装在哪个工具的 skills 目录下都一样，不要写死路径。
 
 默认生成 `baseline-report-<时间>.html`——自包含单文件，零外部依赖，双击就能看。终端同时会打印前 8 个项目的分数，不用非得开浏览器。
 
@@ -51,6 +53,7 @@ python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> -
 | `--open` | html 生成后用浏览器打开 |
 | `--config cfg.json` | 覆盖权重 / 阈值 / 忽略目录，只写要改的键 |
 | `--json r.json` | 额外落一份 JSON，便于后续处理 |
+| `--plan` | `--root` 指向单个项目时，输出补强处方，见第三步 |
 
 把 `--root` 定在**项目的上一层**，别直接指到某个项目——它自己会识别边界。识别依据是 `.git`、包管理文件、构建文件、有入口的脚本目录；`node_modules`、`.venv`、`dist` 这类噪声自动跳过。
 
@@ -75,9 +78,23 @@ python ~/.workbuddy/skills/project-base-audit/scripts/audit.py --root <目录> -
 
 然后看「动手顺序」——它按 **补一下能涨多少** 排，不按分数排。一个 20 分的项目补一条命令能到 50，比一个 85 分的补到 90 值钱得多。
 
-### 第三步 · 补
+### 第三步 · 出处方
 
-查 `references/playbook.md`，按最短板取处方。每条处方都有**验收标准**（补完分数该到多少）和**什么时候别做**。
+选定要补的项目后，对它单独跑：
+
+```bash
+python3 <本 skill 目录>/scripts/audit.py --root <项目目录> --plan
+```
+
+输出三块，全是草案，不改文件：
+
+- **动作清单**：每条带要建/改的文件和验收方式
+- **git 修复提交**：AGENTS.md 的原料。逐条问「不写进去，下一个 agent 还会踩吗」
+- **改动最频繁的文件**：通常藏着隐式耦合，值得在 AGENTS.md 里点名
+
+### 第四步 · 补
+
+按处方逐条做，每条对应的写法查 `references/playbook.md`。agent 基建（hooks、权限、项目 skill、两份指令文件合并）见其中「agent 护栏」一节。
 
 补完重跑一次扫描，对比分数。**没有涨，说明补错了地方。**
 
