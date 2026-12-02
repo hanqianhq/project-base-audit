@@ -40,6 +40,9 @@ python3 scripts/audit.py --root ~/code --format csv --out report.csv
 
 # 换一套权重（团队里 agent 主要用来跑验证，不是写新功能）
 python3 scripts/audit.py --root ~/code --config my-weights.json
+
+# 仓库根目录里还有多个独立 package 时，显式展开嵌套项目
+python3 scripts/audit.py --root ~/code/monorepo --include-nested
 ```
 
 零依赖，Python 3.8+。一次遍历收集全部元信息，扫几十个项目通常在 1 秒内。
@@ -62,6 +65,12 @@ python3 scripts/audit.py --root ~/code/my-app --plan
 ```
 
 输出要补的动作清单（每条带文件和验收方式），再附上 git 历史里的修复提交和改动最频繁的文件，当作写 AGENTS.md 的原料。只出草案，不改文件。
+
+### 项目边界与能力摘要
+
+`--root` 本身已经是一个项目时，默认只扫描这个根目录。这样一个仓库里的 `backend`、`frontend`、`tests`、`scripts` 不会被重复列成项目。需要审计 monorepo 内部 package 时，显式加 `--include-nested`。
+
+JSON 输出除了分数和风险，还包含 `capabilities`。它记录扫描到的启动、验证、数据只读入口、agent hooks、项目 skills、文档索引、migration 和 CI 证据，供后续基建处方或其他 agent 直接消费。能力摘要描述扫描到的入口，不代表命令已经在当前环境成功执行。
 
 ---
 

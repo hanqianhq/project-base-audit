@@ -26,7 +26,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -270,7 +270,9 @@ class Profile:
         n = 0
         for cur, dirs, files in os.walk(self.path, onerror=self._onerr):
             cur_p = Path(cur)
-            dirs[:] = [d for d in dirs if d not in ignore and not d.startswith(".git")]
+            # 保留 .github/.claude/.codex 等 agent 与 CI 配置目录，只跳过真正的
+            # Git 元数据目录。此前 `startswith(".git")` 会把 `.github` 一起丢掉。
+            dirs[:] = [d for d in dirs if d not in ignore and d != ".git"]
             rel_dir = os.path.relpath(cur, self.path).replace("\\", "/")
             if rel_dir == ".":
                 depth = 0
@@ -313,6 +315,17 @@ class Profile:
                 if n >= cap:
                     break
         return n
+
+    def files_named(self, names, cap=200):
+        """返回仓库内指定 basename 的文件，供根仓库聚合子项目证据。"""
+        wanted = set(names)
+        out = []
+        for rel in self.rels:
+            if rel.rsplit("/", 1)[-1] in wanted:
+                out.append(self.path / rel)
+                if len(out) >= cap:
+                    break
+        return out
 
     @property
     def main_lang(self):
@@ -366,12 +379,21 @@ def is_project(names, src, md=0) -> bool:
     return src >= 3
 
 
-def discover(root: Path, max_depth: int, ignore: set):
+def discover(root: Path, max_depth: int, ignore: set, include_nested: bool = False):
+    """发现扫描对象。
+
+    一个仓库根目录通常包含 backend、frontend、tests、scripts 等目录。
+    默认把已经确认是项目的 root 当成一个整体，避免把这些工作目录重复列成
+    独立项目。需要审计 monorepo 内部包时，调用方显式打开 include_nested。
+    """
     root = root.resolve()
     found = []
     names, src, md = quick_probe(root)
-    if is_project(names, src, md):
+    root_is_project = is_project(names, src, md)
+    if root_is_project:
         found.append(root)
+        if not include_nested:
+            return found
 
     for cur, dirs, _files in os.walk(root, onerror=lambda e: None):
         p = Path(cur)
@@ -989,41 +1011,47 @@ def check_data_access(prof: Profile):
     hit = []
 
     env_txt = ""
-    for n in (".env.example", ".env.sample", ".env.template", ".env.dist"):
-        if (p / n).is_file():
-            env_txt += read_text(p / n, 50_000)
+    env_files = prof.files_named((".env.example", ".env.sample", ".env.template", ".env.dist"))
+    for f in env_files:
+        env_txt += read_text(f, 50_000)
 
     # 有没有数据库：只看「连得上」的证据。migrations 目录不算——
     # 有 migration 说明管着库，不代表项目里有连接凭据。
     has_db = bool(DB_ENV_RE.search(env_txt))
     if not has_db:
-        if (p / "prisma" / "schema.prisma").is_file() or (p / "alembic.ini").is_file():
+        if prof.files_named(("schema.prisma", "alembic.ini")):
             has_db = True
         elif DB_DRIVER_RE.search(env_txt):
             has_db = True
-        elif (p / "package.json").is_file():
-            pkg0 = read_json(p / "package.json") or {}
-            deps = {}
-            for k in ("dependencies", "devDependencies"):
-                if isinstance(pkg0.get(k), dict):
-                    deps.update(pkg0[k])
-            if DB_DRIVER_RE.search(" ".join(deps.keys())):
-                has_db = True
-        elif DB_DRIVER_RE.search(read_text(p / "pyproject.toml") + read_text(p / "requirements.txt")):
-            has_db = True
+        else:
+            package_blobs = []
+            for f in prof.files_named(("package.json",)):
+                pkg0 = read_json(f) or {}
+                deps = {}
+                for k in ("dependencies", "devDependencies"):
+                    if isinstance(pkg0.get(k), dict):
+                        deps.update(pkg0[k])
+                package_blobs.append(" ".join(deps.keys()))
+            python_blobs = [read_text(f, 100_000) for f in
+                            prof.files_named(("pyproject.toml", "requirements.txt", "setup.py"))]
+            has_db = bool(DB_DRIVER_RE.search(" ".join(package_blobs + python_blobs)))
 
     # 受控通道：只认「真的能跑的命令」。文档里出现 migrate 这个词不算。
-    blob = "".join(read_text(p / n, 200_000) for n in
-                   ("Makefile", "makefile", "justfile", "Taskfile.yml"))
-    pkg = read_json(p / "package.json") if (p / "package.json").is_file() else None
-    blob += " " + " ".join(str(v) for v in ((pkg or {}).get("scripts") or {}).values())
-    sub = p / "scripts"
-    if sub.is_dir():
-        try:
-            blob += " " + " ".join(f.name for f in sub.iterdir())
-        except OSError:
-            pass
-    has_channel = bool(DB_CHANNEL_RE.search(blob))
+    blob = ""
+    for f in prof.files_named(("Makefile", "makefile", "GNUmakefile", "justfile",
+                               "Taskfile.yml", "Taskfile.yaml", "pyproject.toml")):
+        blob += read_text(f, 200_000) + " "
+    for f in prof.files_named(("package.json",)):
+        pkg = read_json(f) or {}
+        blob += " ".join(str(v) for v in ((pkg.get("scripts") or {}).values())) + " "
+    # 脚本目录里的文件名也是证据，但不要把 prisma/schema.prisma 这类
+    # 数据定义文件误当成查询入口。分隔符要允许 live_query.py 这类写法。
+    script_rels = [rel for rel in prof.rels
+                   if re.search(r"(^|/)(scripts|bin|tools)/", rel)]
+    blob += " " + " ".join(script_rels)
+    has_channel = bool(re.search(
+        r"(?:^|[\s_./-])(db|sql|query|psql|mysql|sqlite|schema|migrate|seed)(?:$|[\s_./-])",
+        blob, re.IGNORECASE))
 
     _af, agent_txt = _read_agent_doc(p)
     if not has_channel and agent_txt:
@@ -1060,7 +1088,7 @@ def check_guard(prof: Profile):
     p = prof.path
     hit, score = [], 0
 
-    if find_first(p, (".env.example", ".env.sample", ".env.template", ".env.dist")):
+    if prof.files_named((".env.example", ".env.sample", ".env.template", ".env.dist")):
         score += 20
         hit.append(".env.example")
 
@@ -1071,13 +1099,20 @@ def check_guard(prof: Profile):
 
     mig_dirs = ("migrations", "migrate", "db/migrate", "alembic", "prisma/migrations",
                 "src/migrations", "database/migrations", "supabase/migrations")
-    if any((p / d).is_dir() for d in mig_dirs):
+    has_migration = any(any(re.search(rf"(^|/){re.escape(d.strip('/'))}(/|$)", rel)
+                            for rel in prof.rels) for d in mig_dirs)
+    if has_migration:
         score += 20
         hit.append("有 migration")
 
-    if ((p / ".github" / "workflows").is_dir() or (p / ".husky").is_dir()
-            or (p / ".pre-commit-config.yaml").is_file()
-            or (p / ".gitlab-ci.yml").is_file()):
+    has_ci_or_hooks = any(re.search(r"(^|/)\.github/workflows/", rel) for rel in prof.rels)
+    has_ci_or_hooks = has_ci_or_hooks or any(
+        Path(rel).name in (".pre-commit-config.yaml", ".gitlab-ci.yml", "Jenkinsfile",
+                           "azure-pipelines.yml", "bitbucket-pipelines.yml")
+        or re.search(r"(^|/)\.husky(/|$)", rel)
+        for rel in prof.rels
+    )
+    if has_ci_or_hooks:
         score += 15
         hit.append("CI/hooks")
 
@@ -1132,6 +1167,49 @@ def agent_harness(p: Path):
     return out
 
 
+def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
+    """把启发式证据压成稳定的能力摘要，供 agent 和后续工具消费。
+
+    分数适合人排序，能力摘要适合机器决定下一步。这里不声称命令一定能成功，
+    只记录扫描到的入口和它们的证据。
+    """
+    ag = agent_harness(prof.path)
+    return {
+        "project": {
+            "kind": kind,
+            "path": str(prof.path),
+            "files": len(prof.rels),
+            "truncated": prof.truncated,
+        },
+        "run": {
+            "available": scores["run"] >= 40,
+            "score": scores["run"],
+            "evidence": evidence["run"][:8],
+        },
+        "verify": {
+            "available": scores["verify"] >= 40,
+            "score": scores["verify"],
+            "evidence": evidence["verify"][:8],
+        },
+        "data_read": {
+            "database_detected": bool(data_meta.get("has_db")),
+            "entrypoint_detected": bool(data_meta.get("has_channel")),
+            "readonly_declared": bool(data_meta.get("has_readonly")),
+        },
+        "agent_harness": {
+            "hooks": ag["hooks"],
+            "deny_rules": ag["deny"],
+            "allow_rules": ag["allow"],
+            "skills": ag["skills"],
+            "commands": ag["commands"],
+            "mcp": ag["mcp"],
+        },
+        "docs_index": any("有文档索引" in str(x) for x in evidence["docs"]),
+        "migration": any("有 migration" in str(x) for x in evidence["guard"]),
+        "ci": any("CI/hooks" in str(x) for x in evidence["guard"]),
+    }
+
+
 def check_fresh(prof: Profile):
     """文档比代码旧多少。旧的文档比没有更糟。"""
     f, _text = _read_agent_doc(prof.path)
@@ -1179,8 +1257,8 @@ def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
     p = prof.path
     risks = []
 
-    has_real_env = any((p / n).is_file() for n in
-                       (".env", ".env.local", ".env.production", ".env.development"))
+    has_real_env = bool(prof.files_named(
+        (".env", ".env.local", ".env.production", ".env.development")))
     gi = read_text(p / ".gitignore", 200_000)
     if has_real_env and not re.search(r"^\s*[./]*\.env", gi, re.MULTILINE):
         risks.append({
@@ -1225,10 +1303,13 @@ def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
             "why": "每轮都占上下文，挤掉真正有用的内容，理解力反而下降",
         })
 
-    has_mig = any((p / d).is_dir() for d in
-                  ("migrations", "db/migrate", "prisma/migrations", "alembic"))
-    has_ci = ((p / ".github" / "workflows").is_dir()
-              or (p / ".gitlab-ci.yml").is_file())
+    has_mig = any(re.search(r"(^|/)(migrations|migrate|alembic)(/|$)", rel)
+                  or re.search(r"(^|/)prisma/migrations(/|$)", rel)
+                  for rel in prof.rels)
+    has_ci = any(re.search(r"(^|/)\.github/workflows/", rel) for rel in prof.rels)
+    has_ci = has_ci or any(Path(rel).name in
+                           (".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml",
+                            "bitbucket-pipelines.yml") for rel in prof.rels)
     if has_mig and not has_ci:
         risks.append({
             "level": "low",
@@ -1309,6 +1390,7 @@ def audit_one(p: Path, cfg):
         "files": len(prof.rels),
         "truncated": prof.truncated,
         "main_lang": prof.main_lang,
+        "capabilities": build_capabilities(prof, kind, scores, evidence, data_meta),
     }
 
 
@@ -1408,7 +1490,8 @@ def build_plan(r, p: Path):
             "agent 不知道去哪查，只能全文 grep", "docs ≥ 70")
 
     return {"name": r["name"], "path": r["path"], "score": r["score"], "band": r["band"],
-            "steps": steps, "harness": ag, "git": git}
+            "steps": steps, "harness": ag, "capabilities": r.get("capabilities", {}),
+            "git": git}
 
 
 def render_plan(plan):
@@ -1530,6 +1613,8 @@ def main():
         description="项目基座体检：测 agent 在这个项目里要跑几次冤枉路")
     ap.add_argument("--root", default=".", help="扫描根目录")
     ap.add_argument("--depth", type=int, default=0, help="递归深度（默认取配置里的 3）")
+    ap.add_argument("--include-nested", action="store_true",
+                    help="root 本身是项目时继续扫描其内部项目（默认只扫描 root）")
     ap.add_argument("--only", default="", help="只看这些项目名，逗号分隔")
     ap.add_argument("--exclude", default="", help="排除这些项目名，逗号分隔")
     ap.add_argument("--top", type=int, default=0, help="只输出最差的 N 个")
@@ -1569,7 +1654,7 @@ def main():
             print(body)
         return 0
 
-    projects = discover(root, cfg["depth"], set(cfg["ignore_dirs"]))
+    projects = discover(root, cfg["depth"], set(cfg["ignore_dirs"]), args.include_nested)
     if args.only:
         want = {s.strip().lower() for s in args.only.split(",") if s.strip()}
         projects = [p for p in projects if p.name.lower() in want]

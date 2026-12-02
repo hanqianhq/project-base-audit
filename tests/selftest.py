@@ -84,6 +84,19 @@ def build_samples(root: Path):
     for i in range(9):
         w(root / "notes", f"n{i}.md", f"# note {i}\n")
 
+    # 仓库根目录：默认只认 root，内部 packages 需要显式 --include-nested
+    mono = root / "mono"
+    (mono / ".git").mkdir(parents=True)
+    w(mono, "package.json", json.dumps({
+        "name": "mono", "dependencies": {"vite": "5"},
+        "scripts": {"dev": "vite", "test": "vitest run"},
+    }))
+    w(mono, "src/main.ts", "export const root = 1;\n")
+    w(mono, "packages/api/package.json", json.dumps({
+        "name": "mono-api", "scripts": {"test": "pytest"},
+    }))
+    w(mono, "packages/api/main.py", "print('api')\n")
+
     # 上下文爆炸：篇幅超预算 + 说教 + 引用的路径全都不存在
     bloated_lines = ["# 规范", ""]
     bloated_lines += [f"你应该始终遵循第 {i} 条规范，保持代码风格一致。"
@@ -110,6 +123,16 @@ def build_samples(root: Path):
         "scripts": {"dev": "next dev"}}))
     w(root / "nopipe", "src/index.ts", "export {}\n")
 
+    # 根仓库的数据库证据可能在 backend 子目录，查询入口可能在 scripts 子目录
+    nested_db = root / "nested-db"
+    w(nested_db, "package.json", json.dumps({
+        "name": "nested-db", "scripts": {"dev": "node server.js"},
+    }))
+    w(nested_db, "backend/.env.example", "DATABASE_URL=postgres://readonly@example/db\n")
+    w(nested_db, "scripts/live_query.py", "# read-only query entry\n")
+    w(nested_db, "AGENTS.md", "生产数据只允许通过 `scripts/live_query.py` 只读查询。\n")
+    w(nested_db, ".gitignore", ".env\n")
+
     # 路由与裸文件名不算失效路径；AGENTS/CLAUDE 各写各的要报；hooks 要认
     rt = root / "routes-app"
     w(rt, "package.json", json.dumps({
@@ -131,9 +154,9 @@ def build_samples(root: Path):
     w(rt, ".claude/skills/release/SKILL.md", "---\nname: release\n---\n")
 
 
-def run_audit(root: Path):
+def run_audit(root: Path, *extra):
     out = subprocess.run(
-        [sys.executable, str(AUDIT), "--root", str(root), "--format", "json"],
+        [sys.executable, str(AUDIT), "--root", str(root), "--format", "json", *extra],
         capture_output=True, text=True, encoding="utf-8",
     )
     if out.returncode != 0:
@@ -149,7 +172,14 @@ def main():
         res = run_audit(tmp)
 
         print("发现项目：")
-        check(len(res) == 9, f"应发现 9 个项目，实际 {len(res)}")
+        check(len(res) == 11, f"应发现 11 个项目，实际 {len(res)}")
+
+        print("\n项目边界：")
+        check("mono" in res, "仓库根目录应被识别")
+        check(not any("mono-api" == k for k in res),
+              "默认不应把仓库内部 package 重复列出")
+        nested = run_audit(tmp / "mono", "--include-nested")
+        check("api" in nested, "--include-nested 应发现内部 package")
 
         print("\n类型识别：")
         for name, want in (("good-app", "web-app"), ("mid-app", "node-service"),
@@ -163,6 +193,23 @@ def main():
         s_bad = res["bad-script"]["score"]
         check(s_good > s_mid > s_bad, f"应 good({s_good}) > mid({s_mid}) > bad({s_bad})")
         check(s_good >= 70, f"完整项目应达可用档，实际 {s_good}")
+
+        print("\n能力摘要：")
+        caps = res["good-app"]["capabilities"]
+        check(caps["run"]["available"] is True, "能力摘要应标记 run")
+        check(caps["verify"]["available"] is True, "能力摘要应标记 verify")
+        check(caps["data_read"]["database_detected"] is False,
+              "无数据库时能力摘要应保持关闭")
+        check(res["nopipe"]["capabilities"]["data_read"]["database_detected"] is True,
+              "能力摘要应识别数据库")
+        nested_data = res["nested-db"]["capabilities"]["data_read"]
+        check(nested_data["database_detected"] is True,
+              "根仓库应聚合子目录的数据库证据")
+        check(nested_data["entrypoint_detected"] is True and nested_data["readonly_declared"] is True,
+              "根仓库应识别子目录只读查询入口")
+        check(caps["agent_harness"]["skills"] == 0,
+              "没有项目 skill 时能力摘要应为 0")
+        check(caps["ci"] is True, "隐藏的 .github 配置应被识别为 CI")
 
         print("\n门槛规则：")
         check(res["mid-app"]["capped"] is True, "mid 缺测试应被门槛压分")
@@ -203,6 +250,7 @@ def main():
              "--format", "json"], capture_output=True, text=True, encoding="utf-8")
         plan = json.loads(pp.stdout) if pp.returncode == 0 else {}
         titles = " ".join(s["title"] for s in plan.get("steps", []))
+        check("capabilities" in plan, "处方应携带能力摘要")
         check("AGENTS.md" in titles, "缺上下文时处方里有写 AGENTS.md")
         check("hooks" in titles, "缺 hooks 时处方里有配 hooks")
         check("测试" in titles, "缺验证时处方里有测试入口")

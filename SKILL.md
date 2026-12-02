@@ -1,6 +1,6 @@
 ---
 name: project-base-audit
-description: 给本地一堆项目做「基座体检」——一键扫描、打分、指出每个项目最该补的那一件事，然后指导 agent 按 ROI 补 AGENTS.md / docs / CLI / 测试入口 / 护栏。当用户说「给项目打分」「这些项目哪个最烂」「我的项目 agent 改不动」「AGENTS.md 该写什么」「项目太多了管不过来」「基座」「体检」「脚手架评估」「我的项目离让 AI 独立干活还差什么」时使用。测的不是文件在不在，是 agent 在这个项目里要跑几次冤枉路。
+description: 通用项目 Agent 基建体检与补强。扫描一个或多个项目，识别项目边界、启动与验证入口、数据访问、文档、规则、hooks、项目 skills 和 CI，按 agent 少走弯路的 ROI 排序，并生成不直接改项目的补强计划。当用户说「给项目打分」「做项目体检」「这些项目哪个最烂」「我的项目 agent 改不动」「AGENTS.md 该写什么」「怎么给项目补 skill / CLI / docs / rule」「项目离让 AI 独立干活还差什么」「帮我完善 agent 基建」时使用。支持普通仓库、monorepo、Web、服务、CLI、脚本、数据、游戏、文档和 skill 仓库。
 agent_created: true
 ---
 
@@ -47,6 +47,7 @@ python3 <本 skill 目录>/scripts/audit.py --root <目录> --format html --open
 |---|---|
 | `--root` | 扫描根目录（必给）。用户只说「我的项目」时，先问清在哪 |
 | `--depth 3` | 递归深度。monorepo 密集或项目埋得深时加大 |
+| `--include-nested` | root 本身是项目时，继续扫描内部 package。默认关闭，避免把 backend/frontend/tests/scripts 重复列出 |
 | `--top 5` | 只看最差的 N 个 |
 | `--only a,b` / `--exclude c,d` | 只看 / 排除指定项目 |
 | `--format md\|json\|csv\|html` | 输出格式，默认 md |
@@ -62,6 +63,8 @@ python3 <本 skill 目录>/scripts/audit.py --root <目录> --format html --open
 不只认 Web。Node / Python / Go / Rust / Java / Kotlin / Scala / Ruby / PHP / C# / C-C++ / Swift / Dart / Elixir / Haskell / Julia / R / Lua，以及 Unity / Unreal / Godot、Flutter / Android、静态页、笔记库、notebook 分析目录。
 
 **认不出的会标成 `unknown` 排到末尾**，不会污染排名。如果真实项目被漏掉，先 `--depth` 加大；还不行就是识别规则缺了，直接改 `PROJECT_MARKERS`。
+
+`--root` 本身已经是项目时，默认把它作为一个整体。monorepo 内部 package 需要显式使用 `--include-nested`，否则仓库级规则、`.env.example` 和只读查询入口会被错误拆散。
 
 不同类型用不同的尺子——笔记库不参与「启动命令」评分，游戏项目不参与「CLI 运行」评分，剔除维度后剩余权重重归一。细则见 `references/rubric.md`。
 
@@ -91,6 +94,7 @@ python3 <本 skill 目录>/scripts/audit.py --root <项目目录> --plan
 - **动作清单**：每条带要建/改的文件和验收方式
 - **git 修复提交**：AGENTS.md 的原料。逐条问「不写进去，下一个 agent 还会踩吗」
 - **改动最频繁的文件**：通常藏着隐式耦合，值得在 AGENTS.md 里点名
+- **能力摘要**：当前已有的启动、验证、数据、agent 和文档入口，供后续执行计划复用
 
 ### 第四步 · 补
 
@@ -134,6 +138,8 @@ python3 <本 skill 目录>/scripts/audit.py --root <项目目录> --plan
 ```
 
 **不要**把 JSON 原样贴出来，不要逐维度念一遍分数——那些是证据，不是结论。
+
+JSON 结果里的 `capabilities` 是给 agent 和后续工具用的机器摘要。先读取它决定下一步是否已有启动、验证、只读数据入口、hooks、skills、文档索引和 CI，再结合分数选择补强动作。`capabilities` 只代表扫描证据，不等于已经运行成功。
 
 ---
 
