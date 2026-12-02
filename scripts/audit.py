@@ -706,7 +706,7 @@ def _looks_like_path(s: str) -> bool:
         return False
     if re.search(r"[*?{}<>:$|=]", s) or "://" in s:
         return False
-    if s.startswith(("/", "-", "@", "#", "npm", "pnpm", "make", "git")):
+    if s.startswith(("/", "-", "@", "#", "…", "...", "npm", "pnpm", "make", "git")):
         return False
     if "/" in s:
         return True
