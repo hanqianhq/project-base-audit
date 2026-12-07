@@ -4,7 +4,7 @@
 
 你手上有 A、B、C 十几个项目，想让 AI 帮你干活。有的它一次就改对，有的它绕三圈还在猜——差别不在模型，在项目的**基座**：能不能一条命令起来、改完三十秒能不能知道对不对、有没有那份「不说就会做错」的事实清单。
 
-这个工具扫一遍，把所有项目按「补一下能涨多少」排出来。
+这个工具扫一遍，告诉你每个项目优先补什么，以及怎么验收。
 
 ```bash
 python3 scripts/audit.py --root ~/code
@@ -82,7 +82,7 @@ JSON 输出除了分数和风险，还包含 `capabilities`。它记录扫描到
 
 Agent 兼容性按能力发现，不把某个工具当成唯一标准。扫描器识别 `.agents/skills`、`.dsh/skills`、`.claude/skills`、`.codex/skills`、`.cursor/skills`，以及 `.agents/rules`、`.cursor/rules` 等规则目录。项目可以维护一份正本，再用软链接或工具适配目录暴露给不同 agent。
 
-`capabilities.release` 会记录 CI workflow、readiness、发布后 smoke、回滚和发布摘要证据。它只检查配置和脚本文本，不执行发布，也不把“有 health 检查”自动当成业务验证通过。
+`capabilities.release` 记录发现的 workflow 和包含部署命令的 workflow，并从部署后的执行步骤提取 readiness、冒烟、回滚和摘要证据。委派到脚本的验证需要沿脚本复核。扫描不会执行发布。
 
 结果还会区分 `skill_findings`、`project_findings`、`interaction_findings` 和 `verification_needed`。扫描器覆盖不足先归到 skill，项目确实缺少的入口归到项目，通用规则和项目特殊结构之间的适配问题归到交互，证据不足的内容保留为待复核。
 
@@ -100,7 +100,7 @@ python3 scripts/audit.py --root ~/code --format html --open
 
 - 顶部一句话结论 + 三个统计（项目数 / 70 分以上 / 被门槛卡住）
 - 总览表：分数、档位、卡点、最短板
-- 动手顺序：按「补一下能涨多少」排
+- 下一步：每个项目最多三项，给出依据、相关文件和验收标准
 - 每个项目一张卡：七维条形图 + 证据 + 压制原因
 
 配色是黑白灰，优先级靠灰度层级和条长表达，不用颜色喊。
@@ -111,20 +111,7 @@ python3 scripts/audit.py --root ~/code --format html --open
 python3 scripts/audit.py --root ~/code
 ```
 
-```
-| 项目      | 类型      | 主语言 | 分数/100 | 档位  | 卡点        | 最短板          |
-|-----------|-----------|--------|----------|-------|-------------|-----------------|
-| projA     | web-app   | js     | 80.8     | 可用  | —           | ops 25、run 65  |
-| projB     | py-service| py     | 19.5     | 不可用| ⚠ 起不来    | context 0、ops 0|
-| projC     | py-script | py     | 0.0      | 不可用| ⚠ 起不来/验不了 | run 0、verify 0 |
-
-## 动手顺序（按「补一下能涨多少」排，不按分数排）
-
-1. projB（19.5 分）— 先补 context（当前 0/100），预估 +21 分
-2. projA（80.8 分）— 先补 ops（当前 25/100），预估 +9 分
-```
-
-排序不等于按分数。**一个 20 分的项目补一条命令能跳到 50，比一个 85 分的补到 90 值钱得多。**
+Markdown 也会显示「下一步」。JSON 的 `next_steps` 提供同一组动作，便于交给另一个 agent。需要完整动作清单和 Git 历史时，使用 `--plan`。
 
 ---
 
@@ -180,7 +167,7 @@ python3 scripts/audit.py --root ~/code
 
 | 风险 | 为什么必须单独标 |
 |---|---|
-| 真实 `.env` 没进 `.gitignore` | 凭据可能已进 git 历史，补 .gitignore 只能止血 |
+| Git 已跟踪或未忽略可能含凭据的 `.env` | 需要核对是否含凭据、已经进入提交或可能被意外提交 |
 | 有数据库，但没有查询入口 | agent 只能自己拼连接串直连生产，一次 UPDATE 就是事故 |
 | 查询入口没写只读约束 | 模型会认为写操作也被允许 |
 | AGENTS.md 引用路径半数失效 | 文档已和代码脱节，会主动误导 |

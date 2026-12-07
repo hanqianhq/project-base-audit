@@ -58,11 +58,25 @@ def build_samples(root: Path):
     w(good, ".env.example", "API_KEY=\n")
     w(good, ".gitignore", ".env\nnode_modules\n")
     w(good, "migrations/001.sql", "select 1;\n")
-    w(good, ".github/workflows/ci.yml", "name: ci\n")
+    w(good, ".github/workflows/ci.yml", """name: CI
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: TODO post-deploy smoke and rollback
+        run: |
+          # Run readiness and rollback here later.
+          echo "post-deploy smoke, rollback and readiness"
+          npm run lint
+      - uses: actions/checkout@v4
+        with:
+          run: kubectl apply -f ignored.yml
+""")
     w(good, "src/main.ts", "export const a = 1;\n")
     w(good, "src/legacy/old.ts", "export const legacy = 1;\n")
     w(good, "src/main.test.ts", "it('x', () => {});\n")
     w(good, "src/b.spec.ts", "it('y', () => {});\n")
+    w(good, "scripts/build.sh", "#!/bin/bash\nnpm run check\nnpm run build\n")
 
     # 中等：能起来，但没上下文、没验收入口
     mid = root / "mid-app"
@@ -75,6 +89,7 @@ def build_samples(root: Path):
     # 裸奔：一个脚本
     bad = root / "bad-script"
     w(bad, "run.py", "print(1)\n")
+    w(bad, ".env.local", "APP_TOKEN=unknown-fixture-only\n")
 
     # 其他语言
     w(root / "gosvc", "go.mod", "module gosvc\n")
@@ -137,7 +152,8 @@ def build_samples(root: Path):
     rt = root / "routes-app"
     w(rt, "package.json", json.dumps({
         "name": "routes-app", "dependencies": {"vite": "5"},
-        "scripts": {"dev": "vite", "test": "vitest run"}}))
+        "scripts": {"dev": "vite", "test": "vitest run", "check": "tsc -p tsconfig.json --noEmit"}}))
+    w(rt, "scripts/build.sh", "#!/bin/bash\nnpm run check\nnpm test\nnpm run build\n")
     w(rt, "src/pages/App.tsx", "export {}\n")
     w(rt, "src/lib/api.ts", "export {}\n")
     w(rt, "AGENTS.md", "\n".join([
@@ -155,6 +171,28 @@ def build_samples(root: Path):
     w(rt, ".claude/skills/release/SKILL.md", "---\nname: release\n---\n")
     w(rt, ".agents/rules/project.md", "- 规则正本\n")
     w(rt, ".agents/skills/dsh-release/SKILL.md", "---\nname: dsh-release\n---\n")
+    w(rt, ".github/workflows/release.yml", """name: Release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash scripts/deploy.sh
+      - run: |
+          kubectl rollout status deployment/web
+          curl -fsS https://example.test/api/health
+          echo "Done" >> "$GITHUB_STEP_SUMMARY"
+      - run: kubectl rollout undo deployment/web
+""")
+    if shutil.which("git"):
+        w(rt, ".env.production", "VITE_MOCK_MODE=false\nVITE_APP_API_BASE_URL=/api\n")
+        w(rt, "backend/.gitignore", ".env.local\n.env\n")
+        w(rt, "backend/.env.local", "API_KEY=local-fixture-only\n")
+        w(rt, "backend/.env", "API_KEY=tracked-fixture-only\n")
+        w(rt, "worker/.env", "API_KEY=untracked-fixture-only\n")
+        w(rt, "worker/.env.production", "VITE_API_KEY=tracked-vite-fixture-only\n")
+        subprocess.run(["git", "init", "-q", str(rt)], check=True)
+        subprocess.run(["git", "-C", str(rt), "add", "-f", ".env.production",
+                        "backend/.env", "worker/.env.production"], check=True)
     try:
         (rt / ".dsh" / "skills").mkdir(parents=True, exist_ok=True)
         os.symlink("../../.agents/skills/dsh-release", rt / ".dsh" / "skills" / "dsh-release")
@@ -218,9 +256,25 @@ def main():
         check(caps["agent_harness"]["skills"] == 0,
               "没有项目 skill 时能力摘要应为 0")
         check(caps["ci"] is True, "隐藏的 .github 配置应被识别为 CI")
-        check(caps["release"]["workflow"] is True, "识别发布 workflow")
+        check(caps["release"]["workflow"] is True, "保留已有的 workflow 发现结果")
+        check(caps["release"].get("deployment_detected") is False,
+              "CI workflow 不应被识别为发布 workflow")
         check(caps["release"]["post_deploy_smoke"] is False,
-              "没有发布后冒烟时应保留缺口")
+              "注释、步骤名和日志不能充当发布后冒烟")
+        check(not caps["release"]["rollback"] and not caps["release"]["readiness"],
+              "注释和日志不能充当回滚或 readiness")
+        check(caps["verify"]["build_gate"] == {"path": "scripts/build.sh", "calls_test": False},
+              "构建脚本未直接引用已有测试时保留待复核证据")
+        check(res["good-app"]["next_steps"][0]["title"] == "复核构建的测试门禁",
+              "构建测试门禁的复核排在普通优化之前")
+        rt_verify = res["routes-app"]["capabilities"]["verify"]
+        check(rt_verify["build_gate"]["calls_test"] is True
+              and "npm run check（tsc --noEmit）" in rt_verify["evidence"],
+              "识别已有构建测试和 check 脚本里的类型检查")
+        release = res["routes-app"]["capabilities"]["release"]
+        check(release.get("deployment_detected") is True, "识别执行部署的 workflow")
+        check(all(release[key] for key in ("post_deploy_smoke", "readiness", "rollback", "summary")),
+              "识别发布 workflow 中实际调用的冒烟、readiness、回滚和摘要")
         check(res["good-app"]["audit_quality"]["complete"] is True,
               "完整扫描应标记 skill 扫描质量正常")
         good_project_findings = res["good-app"]["findings"]["project_findings"]
@@ -251,9 +305,21 @@ def main():
         nt = [x["title"] for x in res["nopipe"]["risks"]]
         check(any("查询入口" in t for t in nt), "识别出有库无查询通道")
         check(res["good-app"]["risks"] == [], "合规项目不应有红旗")
+        unknown_env = res["bad-script"]
+        check(unknown_env["env_git"]["unknown"] == [".env.local"] and not unknown_env["risks"],
+              "无 Git 证据的环境文件标为待复核")
 
         print("\n路径误报与 agent 护栏：")
         ra = res["routes-app"]
+        if shutil.which("git"):
+            env_risks = {x["title"]: x.get("files", []) for x in ra["risks"]
+                         if ".env" in x["title"]}
+            check(env_risks == {"Git 已跟踪可能含凭据的 .env":
+                                ["backend/.env", "worker/.env.production"],
+                                "可能含凭据的 .env 未被忽略": ["worker/.env"]},
+                  "通过 Git 区分已跟踪、未忽略与已忽略文件，排除公开 Vite 配置")
+            check("fixture-only" not in json.dumps(ra),
+                  "报告只展示环境文件路径")
         check(ra["context_meta"]["dead_refs"] == [],
               f"路由/裸文件名不应算失效，实际 {ra['context_meta']['dead_refs']}")
         rt_titles = [x["title"] for x in ra["risks"]]
@@ -278,6 +344,18 @@ def main():
         check("hooks" in titles, "缺 hooks 时处方里有配 hooks")
         check("测试" in titles, "缺验证时处方里有测试入口")
         check("只读查询" in titles, "有库无入口时处方第一条是只读查询入口")
+        steps = res["nopipe"].get("next_steps", [])
+        check(0 < len(steps) <= 3 and steps == plan.get("steps", [])[:3],
+              "默认报告复用处方的前三项动作")
+        check(bool(steps) and all(s["files"] and s["why"] and s["accept"] for s in steps),
+              "下一步带候选文件、理由和验收标准")
+
+        md = subprocess.run(
+            [sys.executable, str(AUDIT), "--root", str(tmp / "nopipe")],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        ).stdout
+        check("## 下一步" in md and "建只读查询入口" in md and "验收" in md,
+              "Markdown 默认显示下一步和验收方式")
 
         print("\nbootstrap：")
         bp = subprocess.run(
@@ -308,6 +386,8 @@ def main():
             check("None" not in doc and "{}" not in doc, "无未替换占位符")
             check('class="tw"' in doc, "表格有横向滚动容器")
             check("max-width:920px" in doc, "正文栏宽受控")
+            check("<h2>下一步" in doc and "建只读查询入口" in doc and "验收" in doc,
+                  "HTML 默认显示下一步和验收方式")
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -15,6 +15,7 @@ import fnmatch
 import json
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
@@ -26,7 +27,7 @@ try:
 except Exception:          # html_report.py 缺失时降级，不影响其他格式
     render_html = None
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -649,6 +650,19 @@ def check_verify(prof: Profile):
     if usable("typecheck") or usable("type-check") or usable("tsc"):
         hit.append("typecheck")
         score += 10
+    elif usable("check") and re.search(r"^(?:npx\s+)?tsc\b[^;&|]*\s--noEmit(?:\s|$)", scripts["check"]):
+        hit.append("npm run check（tsc --noEmit）")
+        score += 10
+
+    build_gate = {}
+    if "npm run test" in hit:
+        entry = "scripts/build.sh"
+        calls = set(re.findall(r"^[ \t]*npm[ \t]+(?:run[ \t]+)?([\w:-]+)(?=[ \t]|$)",
+                               read_text(p / entry), re.MULTILINE))
+        if "build" in calls:
+            build_gate = {"path": entry, "calls_test": any(
+                k in calls and usable(k) for k in ("test", "test:unit", "test:ci")
+            )}
 
     mk = find_first(p, ("Makefile", "makefile", "GNUmakefile"))
     if mk:
@@ -691,7 +705,7 @@ def check_verify(prof: Profile):
         hit.append(f"{tests}+ 测试文件")
         score += 25 if tests >= 3 else 20
 
-    return min(score, 100), hit
+    return min(score, 100), hit, build_gate
 
 
 def _read_agent_doc(p: Path):
@@ -1202,31 +1216,84 @@ def agent_harness(p: Path):
     return out
 
 
+DEPLOY_COMMAND = re.compile(
+    r"^(?:kubectl\s+apply\b|helm\s+upgrade\b|"
+    r"""(?:(?:bash|sh|python3?)\s+)?["']?(?:[^\s"']*/)?deploy(?:[-_][\w.-]+)?\.(?:sh|py)["']?(?:\s|$))"""
+)
+RELEASE_COMMANDS = {
+    "post_deploy_smoke": re.compile(
+        r"""^(?:curl\s+.+/(?:healthz?|readyz?)\b|npm\s+run\s+(?:post-deploy-smoke|smoke)\b|"""
+        r"""(?:(?:bash|sh|python3?)\s+)?["']?(?:[^\s"']*/)?(?:post-deploy-)?smoke\.(?:sh|py)["']?(?:\s|$))"""
+    ),
+    "readiness": re.compile(r"^(?:kubectl\s+rollout\s+status\b|curl\s+.+/readyz?\b)"),
+    "rollback": re.compile(
+        r"^(?:kubectl\s+rollout\s+undo\b|helm\s+rollback\b|"
+        r"""(?:(?:bash|sh|python3?)\s+)?["']?(?:[^\s"']*/)?rollback(?:[-_][\w.-]+)?\.(?:sh|py)["']?(?:\s|$))"""
+    ),
+    "summary": re.compile(r""">>?\s*["']?\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\})["']?(?:\s|$)"""),
+}
+
+
+def workflow_runs(text):
+    """提取常见 workflow steps 中的行内和多行 shell 命令。"""
+    groups = []
+    steps_indent = list_indent = key_indent = run_indent = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if run_indent is not None and indent > run_indent:
+            groups[-1].append(line)
+            continue
+        run_indent = None
+        if re.fullmatch(r"steps:\s*(?:#.*)?", line):
+            steps_indent = indent
+            list_indent = key_indent = None
+            groups.append([])
+        elif steps_indent is not None:
+            if indent < steps_indent or (indent == steps_indent and not line.startswith("- ")):
+                steps_indent = None
+                continue
+            item = re.match(r"-\s+", line)
+            if item is not None and (list_indent is None or indent == list_indent):
+                list_indent = indent
+                key_indent = indent + item.end()
+                line = line[item.end():]
+            elif indent != key_indent:
+                continue
+            run = re.fullmatch(r"run:\s*(.+)", line)
+            if run:
+                value = run[1]
+                if re.match(r"[|>][+-]?(?:\s|$)", value):
+                    run_indent = key_indent
+                else:
+                    groups[-1].append(value.strip("\"'"))
+    return groups
+
+
 def release_capabilities(prof: Profile):
-    """识别发布后验证和回滚证据，不执行发布。"""
-    workflow_files = [prof.path / rel for rel in prof.rels
-                      if re.search(r"(^|/)\.github/workflows/[^/]+\.(yml|yaml)$", rel)]
-    text = "\n".join(read_text(f, 200_000) for f in workflow_files)
-    if not workflow_files:
-        return {
-            "workflow": False, "post_deploy_smoke": False, "readiness": False,
-            "rollback": False, "summary": False, "workflows": [],
-        }
+    """记录 workflow 的静态执行证据。"""
+    workflows = sorted(rel for rel in prof.rels
+                       if re.search(r"(^|/)\.github/workflows/[^/]+\.(yml|yaml)$", rel))
+    deployments = []
+    signals = dict.fromkeys(RELEASE_COMMANDS, False)
+    for rel in workflows:
+        for commands in workflow_runs(read_text(prof.path / rel, 200_000)):
+            deploy = next((i for i, cmd in enumerate(commands) if DEPLOY_COMMAND.search(cmd)), None)
+            if deploy is None:
+                continue
+            deployments.append(rel)
+            for key, pattern in RELEASE_COMMANDS.items():
+                signals[key] |= any(pattern.search(cmd) for cmd in commands[deploy + 1:])
     return {
-        "workflow": True,
-        "post_deploy_smoke": bool(re.search(
-            r"(smoke|post.?deploy|公网.*(health|bundle)|health.*bundle)", text, re.IGNORECASE)),
-        "readiness": bool(re.search(
-            r"(readiness|rollout\s+status|minReadySeconds|/ready\b)", text, re.IGNORECASE)),
-        "rollback": bool(re.search(
-            r"(rollback|roll.?back|restore|previous[_ -]?bundle|prev[_ -]?web)", text, re.IGNORECASE)),
-        "summary": bool(re.search(
-            r"(GITHUB_STEP_SUMMARY|release summary|发布摘要)", text, re.IGNORECASE)),
-        "workflows": [str(f.relative_to(prof.path)) for f in workflow_files],
+        "workflow": bool(workflows), "workflows": workflows,
+        "deployment_detected": bool(deployments), "deployment_workflows": sorted(set(deployments)),
+        **signals,
     }
 
 
-def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
+def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta, build_gate):
     """把启发式证据压成稳定的能力摘要，供 agent 和后续工具消费。
 
     分数适合人排序，能力摘要适合机器决定下一步。这里不声称命令一定能成功，
@@ -1250,6 +1317,7 @@ def build_capabilities(prof: Profile, kind: str, scores, evidence, data_meta):
             "available": scores["verify"] >= 40,
             "score": scores["verify"],
             "evidence": evidence["verify"][:8],
+            "build_gate": build_gate,
         },
         "data_read": {
             "database_detected": bool(data_meta.get("has_db")),
@@ -1312,23 +1380,70 @@ def check_fresh(prof: Profile):
 
 # ---------------------------------------------------------------- 汇总
 
-def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind):
+def public_vite_env(path):
+    if path.name not in (".env.development", ".env.production") or path.is_symlink() or not path.is_file():
+        return False
+    with path.open("r", encoding="utf-8-sig") as source:
+        text = source.read(16_385)
+    if len(text) > 16_384:
+        return False
+    entries = [line.strip() for line in text.splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+    public_setting = re.compile(
+        r"VITE_MOCK_MODE=(?:true|false|0|1)|"
+        r"VITE_(?:[A-Z0-9]+_)*BASE_URL=(?:https?://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._/-]*)?"
+        r"|/(?!/)[A-Za-z0-9._/-]*)"
+    )
+    return bool(entries) and all(public_setting.fullmatch(line) for line in entries)
+
+
+def check_env_git(prof: Profile):
+    """区分 Git 已跟踪、待提交和已忽略的环境文件。"""
+    candidates = []
+    for path in prof.files_named((".env", ".env.local", ".env.production", ".env.development")):
+        try:
+            if public_vite_env(path):
+                continue
+        except (OSError, UnicodeError):
+            pass
+        candidates.append(path.relative_to(prof.path).as_posix())
+    status = {"tracked": [], "unignored": [], "unknown": []}
+    if not candidates:
+        return status
+    try:
+        result = subprocess.run(
+            ["git", "--literal-pathspecs", "-C", str(prof.path), "ls-files",
+             "-t", "-z", "--cached", "--others", "--exclude-standard", "--", *candidates],
+            capture_output=True, check=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        status["unknown"] = sorted(candidates)
+        return status
+    for entry in set(result.stdout.split(b"\0")) - {b""}:
+        key = "unignored" if entry.startswith(b"? ") else "tracked"
+        status[key].append(os.fsdecode(entry[2:]))
+    return {key: sorted(paths) for key, paths in status.items()}
+
+
+def collect_risks(prof: Profile, ctx_meta, data_meta, scores, kind, env_git):
     """红旗：不是分数问题，是「现在就该停下来处理」的问题。
 
     分数用来排序，红旗用来叫停。混在一起会让人对 72 分麻木，
     却对「生产库没有只读保护」毫无反应。
     """
-    p = prof.path
     risks = []
 
-    has_real_env = bool(prof.files_named(
-        (".env", ".env.local", ".env.production", ".env.development")))
-    gi = read_text(p / ".gitignore", 200_000)
-    if has_real_env and not re.search(r"^\s*[./]*\.env", gi, re.MULTILINE):
+    if env_git["tracked"]:
         risks.append({
-            "level": "high",
-            "title": "真实 .env 没进 .gitignore",
-            "why": "凭据可能已经进了 git 历史，补 .gitignore 只能止血，还得换密钥",
+            "level": "high", "title": "Git 已跟踪可能含凭据的 .env",
+            "files": env_git["tracked"],
+            "why": "Git 索引包含 " + "、".join(env_git["tracked"]) + "。需核对是否含凭据和是否进入提交。",
+        })
+    if env_git["unignored"]:
+        risks.append({
+            "level": "high", "title": "可能含凭据的 .env 未被忽略",
+            "files": env_git["unignored"],
+            "why": "Git 未忽略 " + "、".join(env_git["unignored"]) + "，这些文件可能被意外提交。",
         })
 
     if data_meta.get("has_db") and not data_meta.get("has_channel"):
@@ -1409,7 +1524,7 @@ def build_audit_quality(prof: Profile, cfg):
     }
 
 
-def build_findings(risks, quality, kind, scores, capabilities):
+def build_findings(risks, quality, kind, scores, capabilities, env_git):
     """把发现按责任归属分组，供人和后续 agent 选择正确的修复对象。"""
     project = []
     for risk in risks:
@@ -1455,11 +1570,6 @@ def build_findings(risks, quality, kind, scores, capabilities):
             add_gap("项目缺少跨工具常驻规则", "扫描未发现 .agents/rules 或其他工具的规则目录。",
                     "建立一份规则正本，再按工具需要提供适配入口。")
 
-    release = capabilities.get("release", {})
-    if release.get("workflow") and not release.get("post_deploy_smoke"):
-        add_gap("发布后缺少可执行冒烟验证", "发现 CI workflow，但没有识别到部署后的 smoke、health 或公网 bundle 验证。",
-                "发布任务必须在真实入口上验证 readiness、关键业务路径和回滚结果。")
-
     skill = []
     for warning in quality["warnings"]:
         skill.append({
@@ -1473,6 +1583,21 @@ def build_findings(risks, quality, kind, scores, capabilities):
 
     interaction = []
     verification = []
+    release = capabilities["release"]
+    if release["deployment_detected"] and not release["post_deploy_smoke"]:
+        verification.append({
+            "owner": "both", "title": "复核发布后冒烟入口",
+            "evidence": "发现部署命令，未在 workflow 同一任务中的后续步骤识别到冒烟。部署脚本可能已经包含验证。",
+            "confidence": "medium",
+            "next_action": "沿部署命令核对现有脚本。缺少验证时，在同一发布流程补上冒烟。",
+        })
+    if env_git["unknown"]:
+        verification.append({
+            "owner": "both", "title": "环境文件的 Git 状态需要复核",
+            "evidence": "无法核对以下文件的 Git 状态：" + "、".join(env_git["unknown"]),
+            "confidence": "high",
+            "next_action": "在可读的 Git 检出中重扫，核对文件是否被跟踪或忽略。",
+        })
     if kind == "unknown":
         interaction.append({
             "owner": "both",
@@ -1504,7 +1629,7 @@ def audit_one(p: Path, cfg):
     kind = detect_kind(prof)
 
     run_s, run_h = check_run(prof)
-    ver_s, ver_h = check_verify(prof)
+    ver_s, ver_h, build_gate = check_verify(prof)
     ctx_s, ctx_h, ctx_meta = check_context(prof)
     doc_s, doc_h = check_docs(prof)
     ops_s, ops_h = check_ops(prof)
@@ -1550,12 +1675,13 @@ def audit_one(p: Path, cfg):
     weakest = sorted(eff.keys(), key=lambda k: scores[k])[:2]
     max_gain = max(eff[k] * (100 - scores[k]) / 100.0 for k in eff)
 
-    risks = collect_risks(prof, ctx_meta, data_meta, scores, kind)
+    env_git = check_env_git(prof)
+    risks = collect_risks(prof, ctx_meta, data_meta, scores, kind, env_git)
     quality = build_audit_quality(prof, cfg)
-    capabilities = build_capabilities(prof, kind, scores, evidence, data_meta)
-    findings = build_findings(risks, quality, kind, scores, capabilities)
+    capabilities = build_capabilities(prof, kind, scores, evidence, data_meta, build_gate)
+    findings = build_findings(risks, quality, kind, scores, capabilities, env_git)
 
-    return {
+    result = {
         "name": p.name,
         "path": str(p),
         "kind": kind,
@@ -1577,7 +1703,10 @@ def audit_one(p: Path, cfg):
         "truncated": prof.truncated,
         "main_lang": prof.main_lang,
         "capabilities": capabilities,
+        "env_git": env_git,
     }
+    result["next_steps"] = build_steps(result)[:3]
+    return result
 
 
 # ---------------------------------------------------------------- 处方（--plan）
@@ -1591,7 +1720,6 @@ def mine_git_lessons(p: Path, limit: int = 15):
 
     这些是「踩过的坑」最直接的证据。模板人人会写，这些只有这个仓库有。
     """
-    import subprocess
     if not (p / ".git").exists():
         return {"fixes": [], "hot_files": []}
 
@@ -1621,19 +1749,49 @@ def mine_git_lessons(p: Path, limit: int = 15):
     return {"fixes": fixes, "hot_files": hot}
 
 
-def build_plan(r, p: Path):
-    """把体检结果翻成具体动作：每条都带要建/改的文件和验收方式。"""
+def build_steps(r, active_repo=False):
+    """将静态证据转成按优先级排列的补强动作。"""
     s, ctx, data = r["scores"], r["context_meta"], r["data"]
-    ag = agent_harness(p)
+    caps = r["capabilities"]
+    ag = caps["agent_harness"]
+    env = r["env_git"]
+    na = DIM_NOT_APPLICABLE.get(r["kind"], set())
     steps = []
 
     def add(dim, title, files, why, accept):
         steps.append({"dim": dim, "title": title, "files": files, "why": why,
                       "accept": accept})
 
+    if env["tracked"]:
+        add("guard", "核对 Git 已跟踪的环境文件", env["tracked"],
+            "Git 索引已包含这些可能含凭据的文件",
+            "确认文件用途。处理确含凭据的文件，轮换已经进入提交的凭据")
+    if env["unignored"]:
+        add("guard", "忽略本地环境文件", env["unignored"] + [".gitignore"],
+            "Git 会将这些可能含凭据的文件列为可提交",
+            "用 git check-ignore 核对对应路径已被忽略")
+    if r["audit_quality"]["warnings"]:
+        add("scan", "补齐扫描范围后复核", [],
+            " ".join(w["detail"] for w in r["audit_quality"]["warnings"]),
+            "调整扫描上限、忽略目录或读取权限后重跑，确认扫描完成")
+        return steps
     if data.get("has_db") and not data.get("has_channel"):
         add("guard", "建只读查询入口", ["scripts/db-query.*", "Makefile: db-query", "AGENTS.md 一行"],
-            "有库没入口，agent 会自己拼连接串直连", "风险区「有数据库，但没有查询入口」消失")
+            "识别到数据库，未找到统一查询入口", "用测试数据执行一条查询，并确认入口拒绝写操作")
+    if env["unknown"]:
+        add("guard", "核对环境文件的 Git 状态", env["unknown"],
+            "当前扫描无法确认文件是否被 Git 跟踪或忽略",
+            "在可读的 Git 检出中重跑，确认文件状态")
+    release = caps["release"]
+    if release["deployment_detected"] and not release["post_deploy_smoke"]:
+        add("verify", "复核发布后冒烟入口", release["deployment_workflows"],
+            "发现部署命令，冒烟可能在部署脚本中",
+            "核对现有脚本，在测试环境验证发布后的健康检查和关键业务路径")
+    build_gate = caps["verify"]["build_gate"]
+    if build_gate and not build_gate["calls_test"]:
+        add("verify", "复核构建的测试门禁", [build_gate["path"], "package.json"],
+            "项目已有 npm 测试，构建脚本未直接调用。确认流水线是否在构建前运行测试",
+            "复用已有测试命令，验证测试失败能中止构建或阻止产物发布")
     if ctx.get("drift"):
         add("context", "合并 AGENTS.md / CLAUDE.md 为一份正本",
             ["AGENTS.md（正本）", "CLAUDE.md → 一行 @AGENTS.md"],
@@ -1648,24 +1806,23 @@ def build_plan(r, p: Path):
     elif s["context"] < 40:
         add("context", "写 80 行以内的 AGENTS.md", ["AGENTS.md", "CLAUDE.md → @AGENTS.md"],
             "原料见下方 git 修复记录，不写技术栈介绍", "context ≥ 70")
-    if s["verify"] < 60:
+    if s["verify"] < 60 and "verify" not in na:
         add("verify", "加单文件测试入口 + 一键 check", ["Makefile: test / test-one / check"],
             "改完 30 秒内知道对错", "verify ≥ 60，`make check` 一次通过")
     has_run_entry = any(not str(h).startswith("⚠") and h != "有依赖清单"
                         for h in r["evidence"]["run"])
-    if s["run"] < 60 and not has_run_entry and "run" not in DIM_NOT_APPLICABLE.get(r["kind"], set()):
+    if s["run"] < 60 and not has_run_entry and "run" not in na:
         add("run", "加一条启动命令", ["Makefile: dev"],
             "agent 不用读 README 拼命令", "干净目录里 `make dev` 一次成功")
 
     # agent 硬护栏只对「出事有代价」的项目开：有库、有凭据、或改动频繁
-    git = mine_git_lessons(p)
-    stakes = (data.get("has_db") or (p / ".env.example").is_file() or r["files"] > 200
-              or len(git["hot_files"]) >= 3)
+    stakes = (data.get("has_db") or (Path(r["path"]) / ".env.example").is_file()
+              or r["files"] > 200 or active_repo)
     if stakes and not ag["hooks"]:
         add("guard", "配 agent hooks", ["项目工具对应的 hooks 配置"],
             "改完自动跑快速检查；拦危险命令（rm -rf、git push -f、直连生产库）",
             "guard 证据出现「agent hooks」")
-    if stakes and not ag["deny"]:
+    if stakes and not ag["deny_rules"]:
         add("guard", "配 agent 拒绝规则", ["项目工具对应的权限配置"],
             "读 .env、强推、删库这类操作在工具层拒绝，不靠 agent 自觉", "guard 证据出现「拒绝规则」")
     if stakes and not ag["skills"] and s["ops"] < 80:
@@ -1675,8 +1832,14 @@ def build_plan(r, p: Path):
         add("docs", "补文档索引", ["docs/README.md"],
             "agent 不知道去哪查，只能全文 grep", "docs ≥ 70")
 
+    return steps
+
+
+def build_plan(r, p: Path):
+    git = mine_git_lessons(p)
+    steps = build_steps(r, active_repo=len(git["hot_files"]) >= 3)
     return {"mode": "plan", "name": r["name"], "path": r["path"], "score": r["score"],
-            "band": r["band"], "steps": steps, "harness": ag,
+            "band": r["band"], "steps": steps, "harness": agent_harness(p),
             "capabilities": r.get("capabilities", {}),
             "audit_quality": r.get("audit_quality", {}),
             "findings": r.get("findings", {}), "git": git}
@@ -1704,7 +1867,7 @@ def build_bootstrap_contract(plan):
     if not caps.get("docs_index"):
         missing.append("docs_index")
     release = caps.get("release", {})
-    if release.get("workflow") and not release.get("post_deploy_smoke"):
+    if release.get("deployment_detected") and not release.get("post_deploy_smoke"):
         missing.append("release_verify")
 
     return {
@@ -1829,6 +1992,22 @@ def render_md(results, root, cfg):
             L.append(f"- {tag} · `{name}` — {rk['title']}。{rk['why']}")
         L.append("")
 
+    L.append("## 下一步")
+    L.append("")
+    if not any(r["next_steps"] for r in results):
+        L.append("当前证据未显示需要优先补强的事项。")
+        L.append("")
+    for r in results:
+        if not r["next_steps"]:
+            continue
+        L.extend([f"### {r['name']}", ""])
+        for i, step in enumerate(r["next_steps"], 1):
+            L.append(f"{i}. **{step['title']}**。{step['why']}")
+            if step["files"]:
+                L.append("   - 相关文件 " + "、".join(f"`{f}`" for f in step["files"]))
+            L.append(f"   - 验收 {step['accept']}")
+        L.append("")
+
     L.append("## 总览")
     L.append("")
     L.append("| 项目 | 类型 | 主语言 | 分数/100 | 档位 | 卡点 | 最短板 |")
@@ -1842,17 +2021,6 @@ def render_md(results, root, cfg):
     if any(r["truncated"] for r in results):
         L.append("")
         L.append("`*` = 文件数超过扫描上限，结果可能不完整（用 `max_files` 调大）。")
-    L.append("")
-
-    order = sorted(results, key=lambda r: (not r["capped"], -r["max_gain"]))
-    L.append("## 动手顺序（按「补一下能涨多少」排，不按分数排）")
-    L.append("")
-    L.append("一个 20 分的项目补一条命令能跳到 50，比一个 85 分的补到 90 值钱得多。")
-    L.append("")
-    for i, r in enumerate(order[:10], 1):
-        k, v = r["weakest"][0]
-        L.append(f"{i}. **{r['name']}**（{r['score']} 分）— 先补 `{k}`（当前 {v}/100），"
-                 f"预估 +{r['max_gain']:.0f} 分")
     L.append("")
 
     L.append("## 逐项目明细")

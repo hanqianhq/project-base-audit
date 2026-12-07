@@ -134,7 +134,7 @@ tbody tr:last-child td{border-bottom:none}
 /* ---- 动手顺序 ---- */
 ol.order{list-style:none;counter-reset:o;margin:0;padding:0}
 ol.order li{
-  counter-increment:o;display:grid;grid-template-columns:26px 1fr auto;
+  counter-increment:o;display:grid;grid-template-columns:26px 1fr;
   gap:16px;align-items:baseline;padding:15px 0;border-bottom:1px solid var(--line2)
 }
 ol.order li:last-child{border-bottom:none}
@@ -148,7 +148,8 @@ ol.order li::before{
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
   background:#f3f3ed;padding:1px 5px;border-radius:3px
 }
-.gain{font-size:13px;color:var(--ink3);white-space:nowrap;font-variant-numeric:tabular-nums}
+.act p{margin:4px 0;color:var(--ink3);overflow-wrap:anywhere}
+.next-project + .next-project{margin-top:24px}
 
 /* ---- 项目卡片 ---- */
 .card{
@@ -227,15 +228,11 @@ def _lede(results):
     if not results:
         return '<p class="lede">没有扫描到项目。</p>'
     capped = [r for r in results if r["capped"]]
-    order = sorted(results, key=lambda r: (not r["capped"], -r["max_gain"]))
-    first = order[0]
     if capped:
         txt = (f'<strong>{len(capped)}</strong> 个项目卡在「起不来或验不了」——'
                f'其余维度分数再高也是纸面。')
     else:
-        txt = "没有项目卡在门槛上，可以按收益往下补。"
-    txt += f' 最该动手的是 <strong>{escape(first["name"])}</strong>，' \
-           f'补 <code>{first["weakest"][0][0]}</code> 预估能涨 {first["max_gain"]:.0f} 分。'
+        txt = "所有项目均通过本次扫描的门槛检查。"
     return f'<p class="lede">{txt}</p>'
 
 
@@ -275,17 +272,24 @@ def _table(results):
     return f'<div class="tw"><table>{head}<tbody>{"".join(rows)}</tbody></table></div>'
 
 
-def _order(results):
-    order = sorted(results, key=lambda r: (not r["capped"], -r["max_gain"]))[:10]
-    items = []
-    for r in order:
-        k, v = r["weakest"][0]
-        items.append(
-            f'<li><div class="act"><b>{escape(r["name"])}</b> '
-            f'（{r["score"]:.1f} 分）— 先补 <code>{k}</code>'
-            f'（当前 {v}/100）</div>'
-            f'<div class="gain">+{r["max_gain"]:.0f}</div></li>')
-    return f'<ol class="order">{"".join(items)}</ol>'
+def _next_steps(results):
+    projects = []
+    for r in results:
+        steps = r.get("next_steps", [])
+        if not steps:
+            continue
+        items = []
+        for step in steps:
+            files = "、".join(f'<code>{escape(f)}</code>' for f in step["files"])
+            related = f'<p>相关文件 {files}</p>' if files else ""
+            items.append(
+                f'<li><div class="act"><b>{escape(step["title"])}</b>'
+                f'<p>{escape(step["why"])}</p>{related}'
+                f'<p>验收 {escape(step["accept"])}</p></div></li>')
+        projects.append(
+            f'<div class="next-project"><h3>{escape(r["name"])}</h3>'
+            f'<ol class="order">{"".join(items)}</ol></div>')
+    return "".join(projects) or '<p>当前证据未显示需要优先补强的事项。</p>'
 
 
 def _card(r, weights, cap=60):
@@ -376,13 +380,13 @@ def render_html(results, root, cfg, version="1.2.0"):
   {_risks(results)}
 
   <section>
-    <h2>总览<em>满分 100</em></h2>
-    {_table(results)}
+    <h2>下一步</h2>
+    {_next_steps(results)}
   </section>
 
   <section>
-    <h2>动手顺序<em>按补一下能涨多少排，不按分数</em></h2>
-    {_order(results)}
+    <h2>总览<em>满分 100</em></h2>
+    {_table(results)}
   </section>
 
   <section>
